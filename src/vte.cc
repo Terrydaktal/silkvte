@@ -4165,15 +4165,29 @@ repaint_scroll(RepaintRows const& before, RepaintRows const& after, int rows)
         if (ambiguous)
                 return {};
 
-        /* The last streaming row can be edited and moved in the same frame,
-         * which breaks its fingerprint match. When the evidence reaches the
-         * footer, keep the same region across these one-row differences. */
-        auto const footer_first = before.begin() + bottom + 1;
-        auto const footer_last = before.begin() + rows;
-        if (best.amount && best.top == top && best.bottom < bottom &&
-            bottom - best.bottom <= best.amount &&
-            std::count_if(footer_first, footer_last, [](auto hash) { return hash != 0; }) >= 2)
-                best.bottom = bottom;
+        /* A pair of blank rows crossing the top edge looks stationary.
+         * Include it in the moving region without pulling in a header. */
+        while (best.amount && best.top > 0 && !after[best.top - 1] &&
+               !before[best.top - 1] && !before[best.top - 1 + best.amount])
+                --best.top;
+
+        /* A wrap can change both the old partial line and the new fragment.
+         * Follow contiguous edits to the separator above a fixed footer.
+         * Activity below that separator (e.g. a spinner) is independent. */
+        if (best.amount && best.top <= top && best.bottom < bottom) {
+                auto end = best.bottom;
+                while (end < bottom && before[end + 1] != after[end + 1])
+                        ++end;
+                if (end > best.bottom && end - best.bottom <= best.amount + 1 &&
+                    (end == bottom || !after[end + 1])) {
+                        int anchors = 0;
+                        for (int row = end + 1; row < rows; ++row)
+                                if (before[row] && before[row] == after[row] && ++anchors == 2) {
+                                        best.bottom = end;
+                                        break;
+                                }
+                }
+        }
 
         return best;
 }
