@@ -4123,6 +4123,8 @@ repaint_scroll(RepaintRows const& before, RepaintRows const& after, int rows)
                 int start = top;
                 int last_moved = top;
                 int evidence = 0;
+                int prefix_start = top;
+                int prefix_evidence = 0;
                 auto anchors = std::array<uint64_t, repaint_min_distinct_rows>{};
                 int distinct = 0;
                 for (int row = top; row <= bottom; ++row) {
@@ -4147,13 +4149,21 @@ repaint_scroll(RepaintRows const& before, RepaintRows const& after, int rows)
                         if (distinct == repaint_min_distinct_rows &&
                             evidence >= std::min(amount, repaint_large_shift) &&
                             evidence * 2 >= last_moved - start + 1) {
-                                if (evidence > best_evidence) {
-                                        best = {start, last_moved + amount, amount};
-                                        best_evidence = evidence;
+                                /* A single revised row inside a scrolling transcript
+                                 * must not split it in two. Both neighboring runs must
+                                 * independently confirm this same displacement. */
+                                auto const score = evidence + prefix_evidence;
+                                if (score > best_evidence) {
+                                        best = {prefix_evidence ? prefix_start : start, last_moved + amount, amount};
+                                        best_evidence = score;
                                         ambiguous = false;
-                                } else if (evidence == best_evidence) {
+                                } else if (score == best_evidence) {
                                         ambiguous = true;
                                 }
+                                prefix_start = start;
+                                prefix_evidence = before[row] != after[row] ? evidence : 0;
+                        } else {
+                                prefix_evidence = 0;
                         }
 
                         start = row + 1;
@@ -10409,11 +10419,11 @@ Terminal::resolve_reported_wheel() noexcept
         return true;
 }
 
-void
+bool
 Terminal::resolve_output_scroll() noexcept
 {
         if (m_row_count > repaint_max_rows || m_column_count > repaint_max_columns)
-                return;
+                return true;
 
         auto const& before = *m_output_before;
         auto const after = repaint_rows(*this, m_screen->insert_delta, m_row_count, m_column_count);
@@ -10421,9 +10431,15 @@ Terminal::resolve_output_scroll() noexcept
         auto const& rect = pending.rect;
         auto const& previous = m_live_scroll_animation;
         if (pending.amount && (rect.x != m_border.left || rect.width != m_column_count * m_cell_width))
-                return;
+                return true;
 
         auto const move = repaint_scroll(before, after, m_row_count);
+        /* The first part of the next redraw can overtake the last part
+         * of this one. In that case the longer match may be below the
+         * cursor, with a different displacement above it. */
+        if (move.amount && (!move.top || !std::equal(before.begin(), before.begin() + move.top, after.begin())) &&
+            wait_for_repaint(move.top ? move.top : move.bottom, move.amount))
+                return false;
         /* Inline TUIs can insert lines in the composer and repaint the
          * transcript above it in the same frame. The reverse index only
          * describes the composer. Prefer verified transcript motion. */
@@ -10435,7 +10451,7 @@ Terminal::resolve_output_scroll() noexcept
                 m_live_scroll_pending_invalid = false;
                 queue_live_scroll(move.top, move.bottom, 0, m_column_count - 1, move.amount);
                 pending.redraw = true;
-                return;
+                return true;
         }
 
         if (lower_insert && previous.strip_offset > 0 && !previous.wheel_duration &&
@@ -10449,7 +10465,7 @@ Terminal::resolve_output_scroll() noexcept
                         pending = {};
                         m_live_scroll_pending_invalid = false;
                 }
-                return;
+                return true;
         }
 
         /* A whole-screen scroll followed by a fixed footer repaint can
@@ -10464,6 +10480,7 @@ Terminal::resolve_output_scroll() noexcept
                 if (anchors >= 2)
                         pending.clipped_height = (move.bottom + 1) * m_cell_height;
         }
+        return true;
 }
 
 void
@@ -10738,7 +10755,7 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                 if (m_reported_wheel.direction)
                         ready = resolve_reported_wheel();
                 else if (m_output_before && m_live_scroll_enabled)
-                        resolve_output_scroll();
+                        ready = resolve_output_scroll();
                 if (!ready) {
                         paint_live_scroll_frame(cr, offset, m_clear_background ? CAIRO_OPERATOR_SOURCE : CAIRO_OPERATOR_OVER);
                         m_live_scroll_last_offset = offset;

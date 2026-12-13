@@ -1214,7 +1214,7 @@ public:
         void note_reported_wheel(int direction, unsigned reports) noexcept;
         bool wait_for_repaint(int boundary, int amount) noexcept;
         bool resolve_reported_wheel() noexcept;
-        void resolve_output_scroll() noexcept;
+        bool resolve_output_scroll() noexcept;
         void request_live_scroll_tick() noexcept;
         bool prepare_live_scroll_frame() noexcept;
         void render_live_scroll_frame() noexcept;
