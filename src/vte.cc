@@ -10322,9 +10322,13 @@ Terminal::live_scroll_allowed() const noexcept
 void
 Terminal::note_reported_wheel(int direction, unsigned reports) noexcept
 {
+        /* A drag owned by the application (including a selection handed
+         * to tmux) paints its highlight into the same rows as the text.
+         * Keep local selections and other held buttons out of this path. */
+        auto const left_down = (m_mouse_pressed_buttons & 1) || (m_modifiers & GDK_BUTTON1_MASK);
         if ((!m_mouse_scroll_animation_enabled && !m_live_scroll_enabled) ||
             !widget_mapped() || m_selecting || m_will_select_after_threshold ||
-            m_mouse_pressed_buttons || (m_modifiers & GDK_BUTTON1_MASK) ||
+            (m_mouse_pressed_buttons & ~1u) || (left_down && (m_mouse_handled_buttons & 1)) ||
             m_row_count > repaint_max_rows || m_column_count > repaint_max_columns ||
             !_vte_double_equal(m_screen->scroll_delta, m_screen->insert_delta))
                 return;
