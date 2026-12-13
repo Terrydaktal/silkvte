@@ -2838,7 +2838,6 @@ Terminal::scroll_text_up(scrolling_region const& scrolling_region,
 
 #if VTE_GTK == 3
         if (m_live_scroll_enabled || m_reported_wheel.direction) {
-                ++m_live_scroll_serial;
                 queue_live_scroll(scrolling_region.top(), scrolling_region.bottom(),
                                   left, right, amount);
         }
@@ -2951,7 +2950,6 @@ Terminal::scroll_text_down(scrolling_region const& scrolling_region,
 
 #if VTE_GTK == 3
         if (m_live_scroll_enabled || m_reported_wheel.direction) {
-                ++m_live_scroll_serial;
                 queue_live_scroll(scrolling_region.top(), scrolling_region.bottom(),
                                   left, right, -amount);
         }
@@ -4011,7 +4009,7 @@ namespace {
 using RepaintRows = Terminal::RepaintRows;
 constexpr int repaint_max_rows = std::tuple_size_v<RepaintRows>;
 constexpr int repaint_max_columns = 1024;
-constexpr int repaint_max_shift = 6;
+constexpr int repaint_large_shift = 6;
 constexpr int repaint_min_distinct_rows = 4;
 
 /* Use each visible glyph and its column, ignoring style and trailing blanks.
@@ -4118,8 +4116,10 @@ repaint_scroll(RepaintRows const& before, RepaintRows const& after, int rows)
         auto best = RepaintScroll{};
         int best_evidence = 0;
         bool ambiguous = false;
-        for (int amount = 1; amount <= repaint_max_shift &&
-                             amount + repaint_min_distinct_rows <= bottom - top + 1; ++amount) {
+        /* A final report can insert many lines in one redraw. Stop as
+         * soon as the remaining overlap cannot beat the best match. */
+        for (int amount = 1; amount + std::max(best_evidence, repaint_min_distinct_rows)
+                             <= bottom - top + 1; ++amount) {
                 int start = top;
                 int last_moved = top;
                 int evidence = 0;
@@ -4141,11 +4141,12 @@ repaint_scroll(RepaintRows const& before, RepaintRows const& after, int rows)
                                 continue;
                         }
 
-                        /* Require distinct text and a majority of moving rows in
-                         * the matched run. Keep the stationary header and footer
-                         * outside the animated region. */
-                        if (distinct == repaint_min_distinct_rows && evidence >= amount &&
-                            evidence * 2 > last_moved - start + 1) {
+                        /* Blank lines between paragraphs support a match but
+                         * cannot establish one. Require distinct moving text
+                         * across at least half of a contiguous overlap. */
+                        if (distinct == repaint_min_distinct_rows &&
+                            evidence >= std::min(amount, repaint_large_shift) &&
+                            evidence * 2 >= last_moved - start + 1) {
                                 if (evidence > best_evidence) {
                                         best = {start, last_moved + amount, amount};
                                         best_evidence = evidence;
@@ -4196,20 +4197,15 @@ Terminal::process_incoming()
         auto context = ProcessingContext{*this};
 
 #if VTE_GTK == 3
-        auto const repaint_origin = m_screen->insert_delta;
-        auto const repaint_columns = m_column_count;
-        auto const repaint_height = m_row_count;
-        auto const repaint_serial = m_live_scroll_serial;
         if (m_reported_wheel.direction && g_get_monotonic_time() > m_reported_wheel.deadline)
                 m_reported_wheel.direction = 0;
-        bool const check_repaint = m_live_scroll_enabled && !m_reported_wheel.direction &&
-                m_live_scroll_frame && m_live_scroll_screen == m_screen &&
-                context.m_bottom &&
-                repaint_height > repaint_min_distinct_rows && repaint_height <= repaint_max_rows &&
-                repaint_columns <= repaint_max_columns && live_scroll_allowed();
-        RepaintRows before_repaint;
-        if (check_repaint)
-                before_repaint = repaint_rows(*this, repaint_origin, repaint_height, repaint_columns);
+        /* PTY reads can split a single redraw or contain several updates.
+         * Compare the visible grid with the final grid only once per paint. */
+        if (!m_output_before && m_live_scroll_enabled && !m_reported_wheel.direction &&
+            m_live_scroll_frame && m_live_scroll_screen == m_screen && context.m_bottom &&
+            m_row_count > repaint_min_distinct_rows && m_row_count <= repaint_max_rows &&
+            m_column_count <= repaint_max_columns && live_scroll_allowed())
+                m_output_before = repaint_rows(*this, m_screen->insert_delta, m_row_count, m_column_count);
 #endif
 
         /* PRIMARY is only published when a mouse selection ends.  Output can
@@ -4286,38 +4282,6 @@ Terminal::process_incoming()
                 if (m_scroll_on_output || context.m_bottom || m_screen == &m_alternate_screen) {
                         scroll_to_bottom();
                 }
-#if VTE_GTK == 3
-                if (check_repaint && m_screen == context.m_saved_screen &&
-                    _vte_double_equal(m_screen->scroll_delta, m_screen->insert_delta) &&
-                    m_column_count == repaint_columns && m_row_count == repaint_height &&
-                    live_scroll_allowed()) {
-                        auto& pending = m_live_scroll_pending;
-                        if (m_live_scroll_serial == repaint_serial && m_screen->insert_delta == repaint_origin) {
-                                auto const after = repaint_rows(*this, repaint_origin, repaint_height, repaint_columns);
-                                auto const move = repaint_scroll(before_repaint, after, repaint_height);
-                                if (move.amount)
-                                        queue_live_scroll(move.top, move.bottom, 0, repaint_columns - 1, move.amount);
-                        } else if (pending.amount > 0 && !m_live_scroll_pending_invalid &&
-                                   pending.rect.x == m_border.left && pending.rect.y == m_border.top &&
-                                   pending.rect.width == repaint_columns * m_cell_width &&
-                                   pending.rect.height >= (repaint_height - 1) * m_cell_height + 1) {
-                                /* Some inline TUIs scroll the whole grid and then
-                                 * repaint a composer in its old position in the
-                                 * same frame. Keep a confirmed footer stationary. */
-                                auto const after = repaint_rows(*this, m_screen->insert_delta,
-                                                                repaint_height, repaint_columns);
-                                auto const move = repaint_scroll(before_repaint, after, repaint_height);
-                                if (move.amount == pending.amount && move.top == 0 && move.bottom < repaint_height - 1) {
-                                        auto const footer = move.bottom + 1;
-                                        auto const first = before_repaint.begin() + footer;
-                                        auto const last = before_repaint.begin() + repaint_height;
-                                        if (std::equal(first, last, after.begin() + footer) &&
-                                            std::count_if(first, last, [](auto hash) { return hash != 0; }) >= 2)
-                                                pending.clipped_height = footer * m_cell_height;
-                                }
-                        }
-                }
-#endif
                 /* Deselect the current selection if its contents are changed
                  * by this insertion. */
                 if (!m_selection_resolved.empty()) {
@@ -10411,6 +10375,63 @@ Terminal::resolve_reported_wheel() noexcept
 }
 
 void
+Terminal::resolve_output_scroll() noexcept
+{
+        if (m_row_count > repaint_max_rows || m_column_count > repaint_max_columns)
+                return;
+
+        auto const& before = *m_output_before;
+        auto const after = repaint_rows(*this, m_screen->insert_delta, m_row_count, m_column_count);
+        auto& pending = m_live_scroll_pending;
+        auto const& rect = pending.rect;
+        auto const& previous = m_live_scroll_animation;
+        if (pending.amount && (rect.x != m_border.left || rect.width != m_column_count * m_cell_width))
+                return;
+
+        auto const move = repaint_scroll(before, after, m_row_count);
+        /* Inline TUIs can insert lines in the composer and repaint the
+         * transcript above it in the same frame. The reverse index only
+         * describes the composer. Prefer verified transcript motion. */
+        auto const lower_insert = pending.amount < 0 && rect.y > m_border.top &&
+                rect.y + rect.height >= m_border.top + m_row_count * m_cell_height;
+        if (move.amount && (!pending.amount ||
+                            (move.top == 0 && (pending.amount < 0 || m_live_scroll_pending_invalid)))) {
+                pending = {};
+                m_live_scroll_pending_invalid = false;
+                queue_live_scroll(move.top, move.bottom, 0, m_column_count - 1, move.amount);
+                pending.redraw = true;
+                return;
+        }
+
+        if (lower_insert && previous.strip_offset > 0 && !previous.wheel_duration &&
+            previous.rect.y == m_border.top && previous.rect.width == rect.width) {
+                /* If the composer is redrawn separately, let the transcript
+                 * finish moving. Never trade its pending offset for a small
+                 * opposite movement below the unchanged history. */
+                auto const rows = (rect.y - m_border.top) / m_cell_height;
+                if (rows >= repaint_min_distinct_rows && rows <= m_row_count &&
+                    std::equal(before.begin(), before.begin() + rows, after.begin())) {
+                        pending = {};
+                        m_live_scroll_pending_invalid = false;
+                }
+                return;
+        }
+
+        /* A whole-screen scroll followed by a fixed footer repaint can
+         * include a changing status line. Require two stationary text rows
+         * below the matched transcript before clipping the command. */
+        if (pending.amount > 0 && move.amount == pending.amount && move.top == 0 &&
+            rect.y == m_border.top && rect.height >= (m_row_count - 1) * m_cell_height + 1) {
+                int anchors = 0;
+                for (int row = move.bottom + 1; row < m_row_count; ++row)
+                        if (before[row] && before[row] == after[row])
+                                ++anchors;
+                if (anchors >= 2)
+                        pending.clipped_height = (move.bottom + 1) * m_cell_height;
+        }
+}
+
+void
 Terminal::queue_live_scroll(int top, int bottom, int left, int right, int amount) noexcept
 {
         if (!live_scroll_allowed() || !m_live_scroll_frame ||
@@ -10424,7 +10445,7 @@ Terminal::queue_live_scroll(int top, int bottom, int left, int right, int amount
         auto const cell_width = int(m_cell_width);
         auto const cell_height = int(m_cell_height);
         auto const height = get_allocated_rect().height;
-        auto const rect = cairo_rectangle_int_t{
+        auto rect = cairo_rectangle_int_t{
                 m_border.left + left * cell_width,
                 m_border.top + top * cell_height,
                 (right - left + 1) * cell_width,
@@ -10434,6 +10455,13 @@ Terminal::queue_live_scroll(int top, int bottom, int left, int right, int amount
         auto const total = pending.amount + amount;
         m_live_scroll_frame_dirty = true;
         gtk_widget_queue_draw(m_widget);
+        /* Several successive insertions can move the same composer
+         * down while its top advances one line at a time. */
+        if (pending.amount < 0 && amount < 0 && !m_reported_wheel.direction &&
+            rect.x == pending.rect.x && rect.width == pending.rect.width &&
+            rect.y == pending.rect.y - pending.amount * cell_height &&
+            rect.y + rect.height == pending.rect.y + pending.rect.height)
+                rect = pending.rect;
         if ((pending.amount &&
              (!gdk_rectangle_equal(&pending.rect, &rect) ||
               (pending.amount < 0) != (amount < 0))) ||
@@ -10454,6 +10482,7 @@ Terminal::reset_live_scroll() noexcept
         }
         m_live_scroll_last_offset = 0;
         m_reported_wheel.direction = 0;
+        m_output_before.reset();
         m_live_scroll_frame.reset();
         m_live_scroll_frame_dirty = false;
         m_live_scroll_screen = nullptr;
@@ -10664,8 +10693,13 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
 {
         if (!prepare_live_scroll_frame())
                 return false;
-        if (m_reported_wheel.direction && m_live_scroll_frame_dirty)
-                resolve_reported_wheel();
+        if (m_live_scroll_frame_dirty) {
+                if (m_reported_wheel.direction)
+                        resolve_reported_wheel();
+                else if (m_output_before && m_live_scroll_enabled)
+                        resolve_output_scroll();
+        }
+        m_output_before.reset();
         auto const& geometry = m_live_scroll_geometry;
         auto* frame_clock = gtk_widget_get_frame_clock(m_widget);
         auto const now = frame_clock ? gdk_frame_clock_get_frame_time(frame_clock) : g_get_monotonic_time();
@@ -10678,7 +10712,13 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                 auto rect = pending.rect;
                 if (pending.clipped_height > 0)
                         rect.height = pending.clipped_height;
-                if (offset && (!gdk_rectangle_equal(&rect, &m_live_scroll_animation.rect) ||
+                /* Keep momentum if the composer changes height. An upward
+                 * scroll only retains pixels from the top edge. For downward
+                 * movement it is the bottom edge that must stay fixed. */
+                auto const& old = m_live_scroll_animation.rect;
+                auto const same_edge = !pending.wheel && rect.x == old.x && rect.width == old.width &&
+                        (pending.amount > 0 ? rect.y == old.y : rect.y + rect.height == old.y + old.height);
+                if (offset && ((!same_edge && !gdk_rectangle_equal(&rect, &old)) ||
                                pending.wheel != bool(m_live_scroll_animation.wheel_duration) ||
                                (!pending.wheel && (offset < 0) != (pending.amount < 0)))) {
                         m_live_scroll_animation = {};
@@ -10687,21 +10727,23 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                 auto const pixels = pending.amount * geometry.cell_height * geometry.scale;
                 auto const total_offset = offset + pixels;
                 auto const viewport_limit = (rect.height - 1) * geometry.scale;
-                auto const limit = pending.wheel ? viewport_limit : live_scroll_backlog_pixels();
+                /* The lag setting bounds accumulating output. A single
+                 * large redraw (e.g. a completion report) must transition
+                 * from the old image instead of skipping its first rows. */
+                auto const backlog = live_scroll_backlog_pixels();
+                auto const layout_change = pending.redraw && pixels > backlog;
+                auto const limit = pending.wheel || layout_change ? viewport_limit : std::min(viewport_limit, backlog);
                 auto const initial_offset = std::clamp(total_offset, -limit, limit);
                 auto const height = (std::abs(initial_offset) + geometry.scale - 1) / geometry.scale;
-                auto strip = height > 0 && (pending.wheel || std::abs(total_offset) <= viewport_limit)
-                        ? make_live_surface(rect.width, height, geometry.scale) : nullptr;
+                auto strip = height > 0 ? make_live_surface(rect.width, height, geometry.scale) : nullptr;
                 if (strip) {
                         auto const y = initial_offset > 0 ? rect.y : rect.y + rect.height - height;
                         auto const skipped = total_offset - initial_offset;
                         auto strip_cr = vte::take_freeable(cairo_create(strip.get()));
-                        /* A wheel burst can outrun the viewport. Advance the old
-                         * animation just enough to fit the next confirmed step.
-                         * Translating the capture past the viewport would copy
-                         * blank pixels or a stationary header/footer into it. */
-                        auto const crop = pending.wheel ? 0. : double(skipped) / geometry.scale;
-                        auto const source_offset = pending.wheel ? offset - skipped : offset;
+                        /* Advance unfinished travel before cropping any excess
+                         * from this update. Never sample beyond the old frame. */
+                        auto const source_offset = std::clamp(offset - skipped, std::min(0, offset), std::max(0, offset));
+                        auto const crop = double(skipped - (offset - source_offset)) / geometry.scale;
                         cairo_translate(strip_cr.get(), -rect.x, -y - crop);
                         paint_live_scroll_frame(strip_cr.get(), source_offset, CAIRO_OPERATOR_SOURCE);
                         /* Reversing the wheel subtracts the unfinished travel
@@ -10736,7 +10778,12 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                                 auto const next_offset = terminal.live_scroll_offset(gdk_frame_clock_get_frame_time(clock));
                                 if (next_offset != terminal.m_live_scroll_last_offset) {
                                         auto const& rect = terminal.m_live_scroll_animation.rect;
-                                        gtk_widget_queue_draw_area(widget, rect.x, rect.y, rect.width, rect.height);
+                                        /* VTE shares its parent's GdkWindow.
+                                         * Account for tab bars and other insets
+                                         * just as in invalidate_rows(). */
+                                        auto const& allocation = terminal.get_allocated_rect();
+                                        gtk_widget_queue_draw_area(widget, allocation.x + rect.x, allocation.y + rect.y,
+                                                                   rect.width, rect.height);
                                 }
                                 if (next_offset)
                                         return G_SOURCE_CONTINUE;
