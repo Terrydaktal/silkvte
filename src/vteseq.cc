@@ -153,6 +153,9 @@ Terminal::home_cursor()
 void
 Terminal::clear_screen()
 {
+#if VTE_GTK == 3
+        reset_live_scroll();
+#endif
         maybe_retreat_cursor();
 
         auto row = get_xterm_cursor_row();
@@ -253,6 +256,13 @@ Terminal::switch_screen(VteScreen *new_screen)
 {
         /* if (new_screen == m_screen) return; ? */
 
+        if (new_screen != m_screen) {
+                stop_mouse_scroll_animation(true);
+#if VTE_GTK == 3
+                reset_live_scroll();
+#endif
+        }
+
         /* The two screens use different hyperlink pools, so carrying on the idx
          * wouldn't make sense and could lead to crashes.
          * Ideally we'd carry the target URI itself, but I'm just lazy.
@@ -327,6 +337,9 @@ Terminal::update_mouse_protocol() noexcept
                 m_mouse_tracking_mode = MouseTrackingMode::eSEND_XY_ON_CLICK;
         else
                 m_mouse_tracking_mode = MouseTrackingMode::eNONE;
+
+        if (m_mouse_tracking_mode != MouseTrackingMode::eNONE)
+                stop_mouse_scroll_animation(true);
 
         m_mouse_smooth_scroll_x_delta = 0.0;
         m_mouse_smooth_scroll_y_delta = 0.0;

@@ -224,17 +224,27 @@ class ScrollEvent : public EventBase {
         friend class Terminal;
         friend class EventContext;
 
+public:
+        enum class Kind {
+                eWHEEL,
+                ePRECISE,
+                ePRECISE_PIXELS,
+                eSTOP,
+        };
+
 protected:
 
         ScrollEvent() noexcept = default;
 
         constexpr ScrollEvent(unsigned modifiers,
                               double dx,
-                              double dy) noexcept
+                              double dy,
+                              Kind kind) noexcept
                 : EventBase{EventBase::Type::eMOUSE_SCROLL},
                   m_modifiers{modifiers},
                   m_dx{dx},
-                  m_dy{dy}
+                  m_dy{dy},
+                  m_kind{kind}
         {
         }
 
@@ -249,11 +259,13 @@ public:
         constexpr auto modifiers() const noexcept { return m_modifiers; }
         constexpr auto dx()        const noexcept { return m_dx;        }
         constexpr auto dy()        const noexcept { return m_dy;        }
+        constexpr auto kind()      const noexcept { return m_kind;      }
 
 private:
         unsigned m_modifiers;
         double m_dx;
         double m_dy;
+        Kind m_kind;
 }; // class ScrollEvent
 
 class EventContext {

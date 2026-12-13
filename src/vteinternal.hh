@@ -39,6 +39,7 @@ static_assert(CHAR_BIT == 8, "Weird");
 #include "debug.hh"
 #include "clipboard-gtk.hh"
 #if VTE_GTK == 3
+# include "cairo-glue.hh"
 # include "drawing-cairo.hh"
 #elif VTE_GTK == 4
 # include "drawing-gsk.hh"
@@ -573,6 +574,22 @@ public:
         vte::view::coords m_mouse_last_position{-1, -1};
         double m_mouse_smooth_scroll_x_delta{0.0};
         double m_mouse_smooth_scroll_y_delta{0.0};
+        bool const m_mouse_scroll_animation_enabled{
+                g_strcmp0(g_getenv("VTE_SMOOTH_SCROLL_WHEEL"), "1") == 0};
+        guint m_mouse_scroll_tick_id{0};
+        gint64 m_mouse_scroll_start_time{0};
+        gint64 m_mouse_scroll_settle_time{0};
+        gint64 m_mouse_scroll_duration{0};
+        double m_mouse_scroll_start{0.0};
+        double m_mouse_scroll_target{0.0};
+        double m_mouse_scroll_start_tangent{0.0};
+        double m_mouse_scroll_velocity{0.0};
+        bool m_mouse_scroll_interrupted{false};
+        bool mouse_scroll_animation_active() const noexcept { return m_mouse_scroll_tick_id != 0; }
+        void stop_mouse_scroll_animation(bool settle = false);
+        bool mouse_scroll_animation_tick(gint64 now);
+        void smooth_history_scroll(vte::platform::ScrollEvent const& event, double rows);
+        double clamp_scroll_value(double value) const noexcept;
         bool mouse_autoscroll_timer_callback();
         vte::glib::Timer m_mouse_autoscroll_timer{std::bind(&Terminal::mouse_autoscroll_timer_callback,
                                                             this),
@@ -721,6 +738,35 @@ public:
 	/* Data used when rendering */
 #if VTE_GTK == 3
         vte::view::DrawingCairo m_draw{};
+        struct LiveScrollGeometry {
+                int width{}, height{}, scale{};
+                int cell_width{}, cell_height{}, border_left{}, border_top{};
+                bool operator==(LiveScrollGeometry const&) const = default;
+        };
+        struct LiveScrollOperation {
+                cairo_rectangle_int_t rect{};
+                int amount{};
+                int clipped_height{};
+        };
+        struct LiveScrollAnimation {
+                vte::Freeable<cairo_surface_t> outgoing;
+                cairo_rectangle_int_t rect{};
+                int outgoing_y{};
+                int initial_offset{};
+                double initial_velocity{};
+                int64_t start_time{};
+        };
+        bool const m_live_scroll_enabled{g_strcmp0(g_getenv("VTE_SMOOTH_SCROLL"), "1") == 0};
+        unsigned int m_live_scroll_serial{};
+        unsigned int m_live_scroll_tick{};
+        int m_live_scroll_last_offset{};
+        vte::Freeable<cairo_surface_t> m_live_scroll_frame{};
+        bool m_live_scroll_frame_dirty{};
+        VteScreen const* m_live_scroll_screen{};
+        LiveScrollGeometry m_live_scroll_geometry{};
+        LiveScrollOperation m_live_scroll_pending{};
+        bool m_live_scroll_pending_invalid{};
+        LiveScrollAnimation m_live_scroll_animation{};
 #elif VTE_GTK == 4
         vte::view::DrawingGsk m_draw{};
 #endif
@@ -1137,6 +1183,15 @@ public:
                                 int blink_timeout_ms) noexcept;
 
         void draw(cairo_region_t const* region) noexcept;
+#if VTE_GTK == 3
+        bool live_scroll_allowed() const noexcept;
+        void queue_live_scroll(int top, int bottom, int left, int right, int amount) noexcept;
+        void reset_live_scroll() noexcept;
+        int live_scroll_offset(int64_t now, double* velocity = nullptr) const noexcept;
+        void paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_t op) const noexcept;
+        bool draw_live_scroll(cairo_t* cr) noexcept;
+        void draw_cairo(cairo_t* cr) noexcept;
+#endif
         vte::view::Rectangle cursor_rect();
         void paint_cursor();
         void paint_im_preedit_string();
@@ -1343,8 +1398,8 @@ public:
         void emit_eof();
         void emit_selection_changed();
         void queue_adjustment_changed();
-        void queue_adjustment_value_changed(double v);
-        void queue_adjustment_value_changed_clamped(double v);
+        void queue_adjustment_value_changed(double v, bool from_mouse_animation = false);
+        void queue_adjustment_value_changed_clamped(double v, bool from_mouse_animation = false);
         void adjust_adjustments();
         void adjust_adjustments_full();
 

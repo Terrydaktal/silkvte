@@ -1326,8 +1326,16 @@ Widget::event_scroll(GtkEventControllerScroll* controller,
         if (!event)
                 return false;
 
+        auto kind = ScrollEvent::Kind::eWHEEL;
+        if (gdk_event_get_event_type(event) == GDK_SCROLL) {
+                if (gdk_scroll_event_is_stop(event))
+                        kind = ScrollEvent::Kind::eSTOP;
+                else if (gdk_scroll_event_get_unit(event) == GDK_SCROLL_UNIT_SURFACE)
+                        kind = ScrollEvent::Kind::ePRECISE_PIXELS;
+        }
+
         return terminal()->widget_mouse_scroll({gdk_event_get_modifier_state(event),
-                                                dx, dy});
+                                                dx, dy, kind});
 }
 
 void
@@ -1817,6 +1825,7 @@ Widget::scroll_event_from_gdk(GdkEvent* event) const
         if (gdk_event_get_pointer_emulated(event))
                 return std::nullopt;
 
+        auto kind = ScrollEvent::Kind::eWHEEL;
         auto dx = double{}, dy = double{};
         if (!gdk_event_get_scroll_deltas(event, &dx, &dy)) {
                 auto dir = GdkScrollDirection{};
@@ -1831,10 +1840,15 @@ Widget::scroll_event_from_gdk(GdkEvent* event) const
                 case GDK_SCROLL_SMOOTH:
                 default: __builtin_unreachable();
                 }
+        } else if (gdk_event_is_scroll_stop_event(event)) {
+                kind = ScrollEvent::Kind::eSTOP;
+        } else {
+                auto const source = gdk_event_get_source_device(event);
+                if (!source || gdk_device_get_source(source) != GDK_SOURCE_MOUSE)
+                        kind = ScrollEvent::Kind::ePRECISE;
         }
 
-
-        return ScrollEvent{read_modifiers_from_gdk(event), dx, dy};
+        return ScrollEvent{read_modifiers_from_gdk(event), dx, dy, kind};
 }
 
 #endif /* VTE_GTK == 3 */
