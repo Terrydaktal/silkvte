@@ -3160,6 +3160,18 @@ vte_get_feature_flags(void) noexcept
  *
  * Since: 0.40
  */
+extern "C" {
+_VTE_PUBLIC
+gboolean vte_terminal_has_stream_selection_fix (void) noexcept;
+}
+
+/* Required by the private xfce4-terminal build, never by system VTE clients. */
+gboolean
+vte_terminal_has_stream_selection_fix (void) noexcept
+{
+        return TRUE;
+}
+
 guint
 vte_get_major_version (void) noexcept
 {
@@ -5177,6 +5189,33 @@ vte_terminal_get_text_range_format(VteTerminal *terminal,
                                                         length);
 }
 
+extern "C" {
+_VTE_PUBLIC
+char* vte_terminal_get_scrollback_format(VteTerminal* terminal,
+                                         VteFormat format,
+                                         gsize* length) noexcept;
+}
+
+/* Private full-buffer export: GTK scroll adjustments use relative row offsets. */
+char*
+vte_terminal_get_scrollback_format(VteTerminal* terminal,
+                                    VteFormat format,
+                                    gsize* length) noexcept
+try
+{
+        g_return_val_if_fail(VTE_IS_TERMINAL(terminal), nullptr);
+        auto const impl = IMPL(terminal);
+        return _vte_terminal_get_text_range_format_full(terminal, format,
+                                                        impl->m_screen->row_data->delta(), 0,
+                                                        impl->m_screen->row_data->next(), 0,
+                                                        false, length);
+}
+catch (...)
+{
+        vte::log_exception();
+        return nullptr;
+}
+
 /**
  * vte_terminal_reset:
  * @terminal: a #VteTerminal
@@ -6608,6 +6647,85 @@ catch (...)
 {
         vte::log_exception();
         return false;
+}
+
+extern "C" {
+_VTE_PUBLIC gboolean
+vte_terminal_get_selection_bounds(VteTerminal* terminal, glong* sx, glong* sy,
+                                  glong* ex, glong* ey, gboolean* rectangle) noexcept;
+_VTE_PUBLIC gboolean
+vte_terminal_get_selection_drag_bounds(VteTerminal* terminal, glong* sx, glong* sy,
+                                       glong* ex, glong* ey, gboolean* rectangle,
+                                       gboolean* beginning, gboolean* reverse) noexcept;
+_VTE_PUBLIC void
+vte_terminal_delegate_selection_drag(VteTerminal* terminal) noexcept;
+}
+
+/* Private XFCE integration: exact cell boundaries, never a text search. Rows
+ * are relative to the visible viewport; the end column is exclusive. */
+static gboolean
+selection_bounds(VteTerminal* terminal, glong* sx, glong* sy,
+                 glong* ex, glong* ey, gboolean* rectangle, bool dragging) noexcept
+try
+{
+        g_return_val_if_fail(VTE_IS_TERMINAL(terminal), false);
+        auto const impl = IMPL(terminal);
+        auto const selection = impl->m_selection_resolved;
+        if (impl->m_selecting != dragging || selection.empty())
+                return false;
+        auto const top = glong(impl->m_screen->scroll_delta);
+        *sx = selection.start_column();
+        *sy = selection.start_row() - top;
+        *ex = selection.end_column();
+        *ey = selection.end_row() - top;
+        *rectangle = impl->m_selection_block_mode;
+        return true;
+}
+catch (...)
+{
+        vte::log_exception();
+        return false;
+}
+
+gboolean
+vte_terminal_get_selection_bounds(VteTerminal* terminal, glong* sx, glong* sy,
+                                  glong* ex, glong* ey, gboolean* rectangle) noexcept
+{
+        return selection_bounds(terminal, sx, sy, ex, ey, rectangle, false);
+}
+
+gboolean
+vte_terminal_get_selection_drag_bounds(VteTerminal* terminal, glong* sx, glong* sy,
+                                       glong* ex, glong* ey, gboolean* rectangle,
+                                       gboolean* beginning, gboolean* reverse) noexcept
+{
+        if (!selection_bounds(terminal, sx, sy, ex, ey, rectangle, true))
+                return false;
+        auto const impl = IMPL(terminal);
+        *beginning = impl->m_selection_last < impl->m_selection_origin;
+        *reverse = *rectangle &&
+                ((impl->m_selection_last.halfcolumn() < impl->m_selection_origin.halfcolumn()) !=
+                 (impl->m_selection_last.row() < impl->m_selection_origin.row()));
+        return true;
+}
+
+void
+vte_terminal_delegate_selection_drag(VteTerminal* terminal) noexcept
+try
+{
+        g_return_if_fail(VTE_IS_TERMINAL(terminal));
+        auto const impl = IMPL(terminal);
+        impl->stop_autoscroll();
+        impl->m_selecting = false;
+        impl->m_will_select_after_threshold = false;
+        impl->m_mouse_handled_buttons &= ~1;
+        /* Keep the physical pressed-button bit: subsequent motion and release
+         * must reach the application, although the original press was local. */
+        impl->deselect_all();
+}
+catch (...)
+{
+        vte::log_exception();
 }
 
 /**

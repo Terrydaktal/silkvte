@@ -419,6 +419,7 @@ if get_option('gtk3')
     dependencies: libvte_gtk3_deps,
     cpp_args: libvte_gtk3_cppflags,
     install: true,
+    install_dir: meson.is_subproject() ? get_option('libdir') / 'xfce4-terminal' : get_option('libdir'),
   )
 
   libvte_gtk3_dep = declare_dependency(
@@ -428,16 +429,18 @@ if get_option('gtk3')
     link_with: libvte_gtk3
   )
 
-  pkg.generate(
-    libvte_gtk3,
-    version: vte_version,
-    name: 'vte',
-    description: 'VTE widget for GTK+ 3.0',
-    filebase: vte_gtk3_api_name,
-    subdirs: vte_gtk3_api_name,
-    requires: libvte_gtk3_public_deps,
-    variables: 'exec_prefix=${prefix}',
-  )
+  if not meson.is_subproject()
+    pkg.generate(
+      libvte_gtk3,
+      version: vte_version,
+      name: 'vte',
+      description: 'VTE widget for GTK+ 3.0',
+      filebase: vte_gtk3_api_name,
+      subdirs: vte_gtk3_api_name,
+      requires: libvte_gtk3_public_deps,
+      variables: 'exec_prefix=${prefix}',
+    )
+  endif
 endif
 
 if get_option('gtk4')
@@ -516,7 +519,24 @@ if get_option('gtk4')
   )
 endif
 
+# The installed shell integration calls this helper even with tests off.
+# A private subproject only needs it for its own test suite.
+if not meson.is_subproject() or get_option('tests')
+  vte_urlencode_cwd = executable(
+    'vte-urlencode-cwd',
+    cpp_args: [
+      '-nostdlib',
+    ],
+    include_directories: [top_inc,],
+    install: not meson.is_subproject(),
+    install_dir: vte_libexecdir,
+    sources: config_sources + files('urlencode.cc'),
+  )
+endif
+
 ## Tests
+
+if get_option('tests')
 
 # decoder cat
 
@@ -638,23 +658,6 @@ if get_option('gtk3')
   )
 
 endif
-
-# vte-urlencode-cwd
-
-vte_urlencode_cwd_sources = config_sources + files(
-  'urlencode.cc',
-)
-
-vte_urlencode_cwd = executable(
-  'vte-urlencode-cwd',
-  cpp_args: [
-    '-nostdlib',
-  ],
-  include_directories: [top_inc,],
-  install: true,
-  install_dir: vte_libexecdir,
-  sources: vte_urlencode_cwd_sources,
-)
 
 # xticker
 
@@ -1071,6 +1074,8 @@ foreach test: test_scripts_with_arg
   )
 endforeach
 
+endif # tests
+
 # Shell integration
 
 vte_csh = configure_file(
@@ -1079,7 +1084,7 @@ vte_csh = configure_file(
   configuration: {
     'libexecdir': vte_prefix / vte_libexecdir,
   },
-  install: true,
+  install: not meson.is_subproject(),
   install_dir: vte_sysconfdir / 'profile.d',
 )
 
@@ -1089,13 +1094,13 @@ vte_sh = configure_file(
   configuration: {
     'libexecdir': vte_prefix / vte_libexecdir,
   },
-  install: true,
+  install: not meson.is_subproject(),
   install_dir: vte_sysconfdir / 'profile.d',
 )
 
 # Systemd integration
 
-if systemd_dep.found()
+if systemd_dep.found() and not meson.is_subproject()
   install_data(
     sources: 'vte-spawn-.scope.conf',
     install_dir: vte_systemduserunitdir / 'vte-spawn-.scope.d',

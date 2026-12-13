@@ -783,7 +783,9 @@ config_sources = [
 
 subdir('src')
 subdir('bindings')
-subdir('po')
+if not meson.is_subproject()
+  subdir('po')
+endif
 
 if get_option('docs')
   subdir('doc/reference')

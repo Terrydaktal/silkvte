@@ -65,10 +65,12 @@ if get_option('gtk3')
 
   libvte_gtk3_public_headers = libvte_common_public_headers
 
-  install_headers(
-    libvte_gtk3_public_headers,
-    subdir: vte_gtk3_api_path
-  )
+  if not meson.is_subproject()
+    install_headers(
+      libvte_gtk3_public_headers,
+      subdir: vte_gtk3_api_path
+    )
+  endif
 
   libvte_gtk3_public_headers += custom_target(
     'vtetypebuiltins-gtk3.h',
@@ -79,7 +81,7 @@ if get_option('gtk3')
       '@INPUT@',
     ],
     input: libvte_common_enum_headers,
-    install: true,
+    install: not meson.is_subproject(),
     install_dir: vte_includedir / vte_gtk3_api_path,
     output: 'vtetypebuiltins-gtk3.h',
   )
@@ -102,10 +104,12 @@ if get_option('gtk4')
 
   libvte_gtk4_public_headers = libvte_common_public_headers
 
-  install_headers(
-    libvte_gtk4_public_headers,
-    subdir: vte_gtk4_api_path
-  )
+  if not meson.is_subproject()
+    install_headers(
+      libvte_gtk4_public_headers,
+      subdir: vte_gtk4_api_path
+    )
+  endif
 
   libvte_gtk4_public_headers += custom_target(
     'vtetypebuiltins-gtk4.h',
@@ -116,7 +120,7 @@ if get_option('gtk4')
       '@INPUT@',
     ],
     input: libvte_common_enum_headers,
-    install: true,
+    install: not meson.is_subproject(),
     install_dir: vte_includedir / vte_gtk4_api_path,
     output: 'vtetypebuiltins-gtk4.h',
   )

@@ -1,0 +1,13 @@
+# Local Meson builds and compilation databases.
+/build/
+/build-*/
+/compile_commands.json
+/.cache/
+__pycache__/
+
+# Meson's downloaded subprojects and local state.
+/subprojects/.wraplock
+/subprojects/packagecache/
+/subprojects/fast_float/
+/subprojects/fmt/
+/subprojects/simdutf/

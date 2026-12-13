@@ -127,3 +127,11 @@ option(
   value: true,
   description: 'Enable Vala bindings',
 )
+
+# Private terminal builds run their own real-PTY regression coverage.
+option(
+  'tests',
+  type: 'boolean',
+  value: true,
+  description: 'Build upstream unit-test and diagnostic executables',
+)
