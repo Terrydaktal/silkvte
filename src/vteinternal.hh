@@ -1225,7 +1225,8 @@ public:
         int live_scroll_offset(int64_t now) noexcept;
         void retarget_reported_wheel(LiveScrollAnimation& next, GdkFrameClock* clock,
                                      int offset, int pixels) const noexcept;
-        void paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_t op) const noexcept;
+        void paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_t op,
+                                     int strip_height = 0) const noexcept;
         bool draw_live_scroll(cairo_t* cr) noexcept;
         void draw_cairo(cairo_t* cr) noexcept;
 #endif
