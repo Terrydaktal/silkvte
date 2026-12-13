@@ -767,6 +767,7 @@ public:
                 int64_t wheel_duration{};
                 double wheel_tangent{};
                 double wheel_rate{};  // confirmed movement in device pixels per microsecond
+                double output_speed{1.};
         };
         using RepaintRows = std::array<uint64_t, 256>;
         struct ReportedWheel {

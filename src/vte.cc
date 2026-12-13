@@ -10535,8 +10535,8 @@ Terminal::live_scroll_offset(int64_t now) noexcept
         /* At 70 ms the rates match the original critically damped spring.
          * A new row increases the distance while retaining the current speed. */
         auto const equal_rates = m_live_scroll_acceleration_ms == m_live_scroll_deceleration_ms;
-        auto const acceleration = 14.0 * 70.0 / m_live_scroll_acceleration_ms;
-        auto const deceleration = 14.0 * 70.0 / m_live_scroll_deceleration_ms;
+        auto const acceleration = 14.0 * 70.0 * animation.output_speed / m_live_scroll_acceleration_ms;
+        auto const deceleration = 14.0 * 70.0 * animation.output_speed / m_live_scroll_deceleration_ms;
         auto elapsed = std::max<int64_t>(now - animation.last_time, 0) / double(G_TIME_SPAN_SECOND);
         animation.last_time = std::max(animation.last_time, now);
 
@@ -10770,6 +10770,13 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                                                         std::min(distance, double(limit)), velocity, now};
                         if (pending.wheel)
                                 retarget_reported_wheel(next, frame_clock, offset, pixels);
+                        else if (offset && !layout_change) {
+                                /* Catch up before hitting the hard limit. Filter
+                                 * the speed changes so alternating batch sizes
+                                 * don't produce a visible pulse. */
+                                auto const speed = std::clamp(2.25 * next.distance / limit, 1., 2.25);
+                                next.output_speed = std::lerp(m_live_scroll_animation.output_speed, speed, 0.25);
+                        }
                         m_live_scroll_animation = std::move(next);
                         offset = initial_offset;
                 } else {
