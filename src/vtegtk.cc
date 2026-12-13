@@ -3172,6 +3172,57 @@ vte_terminal_has_stream_selection_fix (void) noexcept
         return TRUE;
 }
 
+#if VTE_GTK == 3
+extern "C" {
+
+_VTE_PUBLIC
+void vte_terminal_set_xfce_smooth_scroll_output(VteTerminal* terminal,
+                                              gboolean enabled,
+                                              guint acceleration_ms,
+                                              guint deceleration_ms,
+                                              guint backlog_rows) noexcept;
+_VTE_PUBLIC
+void vte_terminal_set_xfce_smooth_scroll_wheel(VteTerminal* terminal,
+                                             gboolean enabled,
+                                             double lines,
+                                             guint duration_ms,
+                                             guint settle_ms) noexcept;
+
+}
+
+void
+vte_terminal_set_xfce_smooth_scroll_output(VteTerminal* terminal,
+                                         gboolean enabled,
+                                         guint acceleration_ms,
+                                         guint deceleration_ms,
+                                         guint backlog_rows) noexcept
+try
+{
+        g_return_if_fail(VTE_IS_TERMINAL(terminal));
+        IMPL(terminal)->set_xfce_smooth_scroll_output(enabled, acceleration_ms, deceleration_ms, backlog_rows);
+}
+catch (...)
+{
+        vte::log_exception();
+}
+
+void
+vte_terminal_set_xfce_smooth_scroll_wheel(VteTerminal* terminal,
+                                        gboolean enabled,
+                                        double lines,
+                                        guint duration_ms,
+                                        guint settle_ms) noexcept
+try
+{
+        g_return_if_fail(VTE_IS_TERMINAL(terminal));
+        IMPL(terminal)->set_xfce_smooth_scroll_wheel(enabled, lines, duration_ms, settle_ms);
+}
+catch (...)
+{
+        vte::log_exception();
+}
+#endif
+
 guint
 vte_get_major_version (void) noexcept
 {

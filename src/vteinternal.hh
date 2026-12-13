@@ -574,14 +574,19 @@ public:
         vte::view::coords m_mouse_last_position{-1, -1};
         double m_mouse_smooth_scroll_x_delta{0.0};
         double m_mouse_smooth_scroll_y_delta{0.0};
-        bool const m_mouse_scroll_animation_enabled{
+        bool m_mouse_scroll_animation_enabled{
                 g_strcmp0(g_getenv("VTE_SMOOTH_SCROLL_WHEEL"), "1") == 0};
+        static constexpr double default_mouse_scroll_wheel_lines{2.1};
+        double m_mouse_scroll_wheel_lines{default_mouse_scroll_wheel_lines};
+        gint64 m_mouse_scroll_wheel_duration{280 * G_TIME_SPAN_MILLISECOND};
+        gint64 m_mouse_scroll_gesture_settle_duration{80 * G_TIME_SPAN_MILLISECOND};
         guint m_mouse_scroll_tick_id{0};
         gint64 m_mouse_scroll_start_time{0};
         gint64 m_mouse_scroll_settle_time{0};
         gint64 m_mouse_scroll_duration{0};
         double m_mouse_scroll_start{0.0};
         double m_mouse_scroll_target{0.0};
+        double m_mouse_scroll_wheel_remainder{0.0};
         double m_mouse_scroll_start_tangent{0.0};
         double m_mouse_scroll_velocity{0.0};
         bool m_mouse_scroll_interrupted{false};
@@ -752,11 +757,15 @@ public:
                 vte::Freeable<cairo_surface_t> outgoing;
                 cairo_rectangle_int_t rect{};
                 int outgoing_y{};
-                int initial_offset{};
-                double initial_velocity{};
-                int64_t start_time{};
+                int strip_offset{};
+                double distance{};
+                double velocity{};
+                int64_t last_time{};
         };
-        bool const m_live_scroll_enabled{g_strcmp0(g_getenv("VTE_SMOOTH_SCROLL"), "1") == 0};
+        bool m_live_scroll_enabled{g_strcmp0(g_getenv("VTE_SMOOTH_SCROLL"), "1") == 0};
+        unsigned int m_live_scroll_acceleration_ms{70};
+        unsigned int m_live_scroll_deceleration_ms{70};
+        unsigned int m_live_scroll_backlog_rows{8};
         unsigned int m_live_scroll_serial{};
         unsigned int m_live_scroll_tick{};
         int m_live_scroll_last_offset{};
@@ -1187,7 +1196,8 @@ public:
         bool live_scroll_allowed() const noexcept;
         void queue_live_scroll(int top, int bottom, int left, int right, int amount) noexcept;
         void reset_live_scroll() noexcept;
-        int live_scroll_offset(int64_t now, double* velocity = nullptr) const noexcept;
+        int live_scroll_backlog_pixels() const noexcept;
+        int live_scroll_offset(int64_t now) noexcept;
         void paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_t op) const noexcept;
         bool draw_live_scroll(cairo_t* cr) noexcept;
         void draw_cairo(cairo_t* cr) noexcept;
@@ -1704,10 +1714,20 @@ public:
         bool set_rewrap_on_resize(bool rewrap);
         bool set_scrollback_lines(long lines);
         bool set_fallback_scrolling(bool set);
+        void set_xfce_smooth_scroll_wheel(bool enabled,
+                                          double lines,
+                                          unsigned int duration_ms,
+                                          unsigned int settle_ms) noexcept;
         auto fallback_scrolling() const noexcept { return m_fallback_scrolling; }
         bool set_scroll_on_insert(bool scroll);
         bool set_scroll_on_keystroke(bool scroll);
         bool set_scroll_on_output(bool scroll);
+#if VTE_GTK == 3
+        void set_xfce_smooth_scroll_output(bool enabled,
+                                           unsigned int acceleration_ms,
+                                           unsigned int deceleration_ms,
+                                           unsigned int backlog_rows) noexcept;
+#endif
         bool set_images_enabled(bool enabled);
         bool set_word_char_exceptions(std::optional<std::string_view> stropt);
         void set_clear_background(bool setting);
