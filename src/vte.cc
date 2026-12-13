@@ -10341,8 +10341,10 @@ Terminal::note_reported_wheel(int direction, unsigned reports) noexcept
         if (!wheel.direction || now > wheel.deadline) {
                 wheel.before = repaint_rows(*this, m_screen->insert_delta, m_row_count, m_column_count);
                 wheel.reports = 0;
+                wheel.reversed = false;
         } else if (wheel.direction != direction) {
                 wheel.reports = 0;
+                wheel.reversed = true;
         }
         wheel.reports += reports;
         wheel.direction = direction;
@@ -10364,8 +10366,20 @@ Terminal::resolve_reported_wheel() noexcept
         }
 
         auto const after = repaint_rows(*this, m_screen->insert_delta, m_row_count, m_column_count);
-        auto const move = wheel_repaint_scroll(wheel.before, after, m_row_count, wheel.direction);
         auto& pending = m_live_scroll_pending;
+        /* When the wheel reverses between paints, opposing insert/delete
+         * commands can cancel out or still leave a net shift in the first
+         * direction. Preserve the motion already on screen in either case. */
+        if (wheel.reversed && pending.amount && wheel.before == after) {
+                pending = {};
+                m_live_scroll_pending_invalid = false;
+                wheel.reversed = false;
+                wheel.deadline = std::min(wheel.deadline, now + 40 * G_TIME_SPAN_MILLISECOND);
+                return;
+        }
+        auto move = wheel_repaint_scroll(wheel.before, after, m_row_count, wheel.direction);
+        if (!move.amount && wheel.reversed)
+                move = wheel_repaint_scroll(wheel.before, after, m_row_count, -wheel.direction);
         if (move.amount) {
                 pending = {};
                 m_live_scroll_pending_invalid = false;
@@ -10383,7 +10397,8 @@ Terminal::resolve_reported_wheel() noexcept
         /* Several reports may be redrawn together or across successive
          * frames. Keep a short window for a split reply without assuming
          * how many rows an application scrolls per report. */
-        if (--wheel.reports) {
+        wheel.reversed = false;
+        if (move.amount * wheel.direction < 0 || --wheel.reports) {
                 wheel.before = after;
                 wheel.deadline = std::min(wheel.deadline, now + 40 * G_TIME_SPAN_MILLISECOND);
         } else {
@@ -10509,6 +10524,42 @@ Terminal::live_scroll_offset(int64_t now) noexcept
 }
 
 void
+Terminal::retarget_reported_wheel(LiveScrollAnimation& next, GdkFrameClock* clock,
+                                  int offset, int pixels) const noexcept
+{
+        /* Estimate speed from confirmed travel, since applications choose
+         * their own step size and can combine several reports in one reply.
+         * The first step always gets the configured duration. */
+        constexpr auto interval = 20 * G_TIME_SPAN_MILLISECOND;
+        next.wheel_rate = double(std::abs(pixels)) / interval;
+        next.wheel_duration = m_mouse_scroll_wheel_duration;
+        if (!offset || (offset < 0) != (next.strip_offset < 0))
+                return;
+
+        auto const& previous = m_live_scroll_animation;
+        auto const elapsed = std::max<int64_t>(next.last_time - previous.last_time, 0);
+        if ((offset < 0) == (pixels < 0)) {
+                next.wheel_rate = (previous.wheel_rate * interval + std::abs(pixels)) / (interval + elapsed);
+                /* At steady speed the cubic's initial slope is 1.5 times
+                 * distance / duration. Aim for half a viewport of lag, but
+                 * give even a large batch at least three frames to settle. */
+                auto const viewport = next.rect.height * m_live_scroll_geometry.scale;
+                auto const duration = int64_t(0.75 * viewport / next.wheel_rate);
+                gint64 refresh = 0;
+                if (clock)
+                        gdk_frame_clock_get_refresh_info(clock, next.last_time, &refresh, nullptr);
+                next.wheel_duration = std::min(next.wheel_duration, std::max(duration, 3 * refresh));
+        } else {
+                /* A reversal that only cancels part of the remaining travel
+                 * must not restart the old movement for another full step. */
+                next.wheel_duration = std::max<int64_t>(previous.wheel_duration - elapsed, 1);
+        }
+
+        /* Preserve the current speed up to the cubic's monotonicity bound. */
+        next.wheel_tangent = std::clamp(next.velocity * next.wheel_duration, 0., 3. * next.distance);
+}
+
+void
 Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_t op) const noexcept
 {
         auto const& animation = m_live_scroll_animation;
@@ -10631,29 +10682,35 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                 }
                 auto const pixels = pending.amount * geometry.cell_height * geometry.scale;
                 auto const total_offset = offset + pixels;
-                auto const limit = pending.wheel ? (rect.height - 1) * geometry.scale : live_scroll_backlog_pixels();
+                auto const viewport_limit = (rect.height - 1) * geometry.scale;
+                auto const limit = pending.wheel ? viewport_limit : live_scroll_backlog_pixels();
                 auto const initial_offset = std::clamp(total_offset, -limit, limit);
                 auto const height = (std::abs(initial_offset) + geometry.scale - 1) / geometry.scale;
-                auto strip = height > 0 && std::abs(total_offset) <= (rect.height - 1) * geometry.scale
+                auto strip = height > 0 && (pending.wheel || std::abs(total_offset) <= viewport_limit)
                         ? make_live_surface(rect.width, height, geometry.scale) : nullptr;
                 if (strip) {
                         auto const y = initial_offset > 0 ? rect.y : rect.y + rect.height - height;
-                        auto const skipped = double(total_offset - initial_offset) / geometry.scale;
+                        auto const skipped = total_offset - initial_offset;
                         auto strip_cr = vte::take_freeable(cairo_create(strip.get()));
-                        /* Preserve only the part of the old frame next to the new
-                         * one when output arrives faster than it can animate. */
-                        cairo_translate(strip_cr.get(), -rect.x, -y - skipped);
-                        paint_live_scroll_frame(strip_cr.get(), offset, CAIRO_OPERATOR_SOURCE);
+                        /* A wheel burst can outrun the viewport. Advance the old
+                         * animation just enough to fit the next confirmed step.
+                         * Translating the capture past the viewport would copy
+                         * blank pixels or a stationary header/footer into it. */
+                        auto const crop = pending.wheel ? 0. : double(skipped) / geometry.scale;
+                        auto const source_offset = pending.wheel ? offset - skipped : offset;
+                        cairo_translate(strip_cr.get(), -rect.x, -y - crop);
+                        paint_live_scroll_frame(strip_cr.get(), source_offset, CAIRO_OPERATOR_SOURCE);
                         /* Reversing the wheel subtracts the unfinished travel
                          * before choosing which edge of the old frame to keep. */
                         auto const distance = pending.wheel ? double(std::abs(initial_offset)) :
                                 (offset ? m_live_scroll_animation.distance : 0) + std::abs(pixels);
                         auto const velocity = offset && (offset < 0) == (initial_offset < 0)
                                 ? m_live_scroll_animation.velocity : 0.;
-                        auto const duration = pending.wheel ? m_mouse_scroll_wheel_duration : 0;
-                        m_live_scroll_animation = {std::move(strip), rect, y, initial_offset,
-                                                   std::min(distance, double(limit)), velocity, now,
-                                                   duration, std::clamp(velocity * duration, 0., 1.5 * distance)};
+                        auto next = LiveScrollAnimation{std::move(strip), rect, y, initial_offset,
+                                                        std::min(distance, double(limit)), velocity, now};
+                        if (pending.wheel)
+                                retarget_reported_wheel(next, frame_clock, offset, pixels);
+                        m_live_scroll_animation = std::move(next);
                         offset = initial_offset;
                 } else {
                         m_live_scroll_animation = {};

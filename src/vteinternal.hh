@@ -765,6 +765,7 @@ public:
                 int64_t last_time{};
                 int64_t wheel_duration{};
                 double wheel_tangent{};
+                double wheel_rate{};  // confirmed movement in device pixels per microsecond
         };
         using RepaintRows = std::array<uint64_t, 256>;
         struct ReportedWheel {
@@ -772,6 +773,7 @@ public:
                 int direction{};
                 unsigned reports{};
                 int64_t deadline{};
+                bool reversed{};
         };
         ReportedWheel m_reported_wheel{};
         bool m_live_scroll_enabled{g_strcmp0(g_getenv("VTE_SMOOTH_SCROLL"), "1") == 0};
@@ -1214,6 +1216,8 @@ public:
         void reset_live_scroll() noexcept;
         int live_scroll_backlog_pixels() const noexcept;
         int live_scroll_offset(int64_t now) noexcept;
+        void retarget_reported_wheel(LiveScrollAnimation& next, GdkFrameClock* clock,
+                                     int offset, int pixels) const noexcept;
         void paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_t op) const noexcept;
         bool draw_live_scroll(cairo_t* cr) noexcept;
         void draw_cairo(cairo_t* cr) noexcept;
