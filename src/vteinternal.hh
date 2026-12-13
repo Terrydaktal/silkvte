@@ -783,6 +783,7 @@ public:
         unsigned int m_live_scroll_deceleration_ms{70};
         unsigned int m_live_scroll_backlog_rows{8};
         std::optional<RepaintRows> m_output_before{};
+        int64_t m_repaint_deadline{};
         unsigned int m_live_scroll_tick{};
         int m_live_scroll_last_offset{};
         vte::Freeable<cairo_surface_t> m_live_scroll_frame{};
@@ -1211,8 +1212,10 @@ public:
 #if VTE_GTK == 3
         bool live_scroll_allowed() const noexcept;
         void note_reported_wheel(int direction, unsigned reports) noexcept;
-        void resolve_reported_wheel() noexcept;
+        bool wait_for_repaint(int boundary, int amount) noexcept;
+        bool resolve_reported_wheel() noexcept;
         void resolve_output_scroll() noexcept;
+        void request_live_scroll_tick() noexcept;
         bool prepare_live_scroll_frame() noexcept;
         void render_live_scroll_frame() noexcept;
         void queue_live_scroll(int top, int bottom, int left, int right, int amount) noexcept;

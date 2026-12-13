@@ -10333,10 +10333,27 @@ Terminal::note_reported_wheel(int direction, unsigned reports) noexcept
         wheel.deadline = now + 200 * G_TIME_SPAN_MILLISECOND;
 }
 
+/* A remote multiplexer can send a full redraw across multiple PTY reads.
+ * A hidden cursor at the moving boundary, well inside the screen, suggests
+ * we have only the prefix. Keep the previous image and the original grid
+ * until the suffix arrives. Bound the wait even if the sender goes idle. */
+bool
+Terminal::wait_for_repaint(int boundary, int amount) noexcept
+{
+        auto const row = int(m_screen->cursor.row - m_screen->insert_delta);
+        if (m_modes_private.DEC_TEXT_CURSOR() || row < 2 || row + 4 >= m_row_count ||
+            (amount && std::abs(row - boundary) > std::abs(amount) + 2))
+                return false;
+        auto const now = g_get_monotonic_time();
+        if (!m_repaint_deadline)
+                m_repaint_deadline = now + 40 * G_TIME_SPAN_MILLISECOND;
+        return now < m_repaint_deadline;
+}
+
 /* Resolve once per paint, not once per PTY read. tmux can send five IL/DL
  * commands followed by a repaint spanning several wheel steps. Use the net
  * displacement in place of the provisional commands, never add the two. */
-void
+bool
 Terminal::resolve_reported_wheel() noexcept
 {
         auto& wheel = m_reported_wheel;
@@ -10344,7 +10361,7 @@ Terminal::resolve_reported_wheel() noexcept
         if (now > wheel.deadline ||
             m_row_count > repaint_max_rows || m_column_count > repaint_max_columns) {
                 wheel.direction = 0;
-                return;
+                return true;
         }
 
         auto const after = repaint_rows(*this, m_screen->insert_delta, m_row_count, m_column_count);
@@ -10357,11 +10374,14 @@ Terminal::resolve_reported_wheel() noexcept
                 m_live_scroll_pending_invalid = false;
                 wheel.reversed = false;
                 wheel.deadline = std::min(wheel.deadline, now + 40 * G_TIME_SPAN_MILLISECOND);
-                return;
+                return true;
         }
         auto move = wheel_repaint_scroll(wheel.before, after, m_row_count, wheel.direction);
         if (!move.amount && wheel.reversed)
                 move = wheel_repaint_scroll(wheel.before, after, m_row_count, -wheel.direction);
+        if (move.bottom + 1 < m_row_count && wheel.before != after &&
+            wait_for_repaint(move.bottom, move.amount))
+                return false;
         if (move.amount) {
                 pending = {};
                 m_live_scroll_pending_invalid = false;
@@ -10370,7 +10390,7 @@ Terminal::resolve_reported_wheel() noexcept
                 if (!m_live_scroll_enabled && pending.amount)
                         m_live_scroll_pending_invalid = true;
                 wheel.before = after;
-                return;
+                return true;
         }
         if (m_mouse_scroll_animation_enabled)
                 pending.wheel = true;
@@ -10386,6 +10406,7 @@ Terminal::resolve_reported_wheel() noexcept
         } else {
                 wheel.direction = 0;
         }
+        return true;
 }
 
 void
@@ -10495,6 +10516,7 @@ Terminal::reset_live_scroll() noexcept
                 m_live_scroll_tick = 0;
         }
         m_live_scroll_last_offset = 0;
+        m_repaint_deadline = 0;
         m_reported_wheel.direction = 0;
         m_output_before.reset();
         m_live_scroll_frame.reset();
@@ -10707,17 +10729,25 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
 {
         if (!prepare_live_scroll_frame())
                 return false;
-        if (m_live_scroll_frame_dirty) {
-                if (m_reported_wheel.direction)
-                        resolve_reported_wheel();
-                else if (m_output_before && m_live_scroll_enabled)
-                        resolve_output_scroll();
-        }
-        m_output_before.reset();
         auto const& geometry = m_live_scroll_geometry;
         auto* frame_clock = gtk_widget_get_frame_clock(m_widget);
         auto const now = frame_clock ? gdk_frame_clock_get_frame_time(frame_clock) : g_get_monotonic_time();
         auto offset = live_scroll_offset(now);
+        if (m_live_scroll_frame_dirty) {
+                bool ready = true;
+                if (m_reported_wheel.direction)
+                        ready = resolve_reported_wheel();
+                else if (m_output_before && m_live_scroll_enabled)
+                        resolve_output_scroll();
+                if (!ready) {
+                        paint_live_scroll_frame(cr, offset, m_clear_background ? CAIRO_OPERATOR_SOURCE : CAIRO_OPERATOR_OVER);
+                        m_live_scroll_last_offset = offset;
+                        request_live_scroll_tick();
+                        return true;
+                }
+        }
+        m_repaint_deadline = 0;
+        m_output_before.reset();
         auto const pending = std::exchange(m_live_scroll_pending, {});
         if (std::exchange(m_live_scroll_pending_invalid, false)) {
                 m_live_scroll_animation = {};
@@ -10791,11 +10821,23 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
         paint_live_scroll_frame(cr, offset, m_clear_background ? CAIRO_OPERATOR_SOURCE : CAIRO_OPERATOR_OVER);
         m_live_scroll_last_offset = offset;
 
-        if (offset && !m_live_scroll_tick)
+        if (offset)
+                request_live_scroll_tick();
+        return true;
+}
+
+void
+Terminal::request_live_scroll_tick() noexcept
+{
+        if (!m_live_scroll_tick)
                 m_live_scroll_tick = gtk_widget_add_tick_callback(
                         m_widget,
                         +[](GtkWidget* widget, GdkFrameClock* clock, gpointer data) -> gboolean {
                                 auto& terminal = *static_cast<Terminal*>(data);
+                                if (terminal.m_repaint_deadline) {
+                                        gtk_widget_queue_draw(widget);
+                                        return G_SOURCE_CONTINUE;
+                                }
                                 auto const next_offset = terminal.live_scroll_offset(gdk_frame_clock_get_frame_time(clock));
                                 if (next_offset != terminal.m_live_scroll_last_offset) {
                                         auto const& rect = terminal.m_live_scroll_animation.rect;
@@ -10812,7 +10854,6 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                                 return G_SOURCE_REMOVE;
                         },
                         this, nullptr);
-        return true;
 }
 
 void
