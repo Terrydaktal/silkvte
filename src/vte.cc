@@ -4048,8 +4048,10 @@ struct RepaintScroll {
         int amount{};
 };
 
-/* Match the portion of the viewport that moved in the requested direction
- * when an application repaints its screen in response to the wheel. */
+/* A mouse-aware application can repaint its entire viewport instead of
+ * scrolling it. Match the overlap in the requested direction. The entering
+ * strip is part of the movement even if its last row is blank or repeated.
+ * Only exclude rows that actually stayed put outside the overlap. */
 RepaintScroll
 wheel_repaint_scroll(RepaintRows const& before, RepaintRows const& after,
                      int rows, int direction) noexcept
@@ -4064,11 +4066,24 @@ wheel_repaint_scroll(RepaintRows const& before, RepaintRows const& after,
                 --last;
 
         for (int shift = 1; shift < last - first; ++shift) {
-                auto const top = first;
-                auto const bottom = last;
-                auto const begin = top;
-                auto const end = bottom - shift;
-                constexpr auto required = 2;
+                auto top = first;
+                auto bottom = last;
+                while (top > 0 && old_rows[top - 1 + shift] == new_rows[top - 1])
+                        --top;
+                while (bottom + 1 < rows && old_rows[bottom + 1] == new_rows[bottom + 1 - shift])
+                        ++bottom;
+
+                /* tmux may render a wrapped line differently when it
+                 * reaches an edge. Require stronger evidence for that case,
+                 * and include the edge in the animation. */
+                auto begin = top;
+                auto end = bottom - shift;
+                if (old_rows[begin + shift] != new_rows[begin])
+                        ++begin;
+                if (old_rows[end + shift] != new_rows[end])
+                        --end;
+                auto const exact = begin == top && end == bottom - shift;
+                auto const required = exact ? 2 : repaint_min_distinct_rows;
                 if (end - begin + 1 < required ||
                     !std::equal(old_rows.begin() + begin + shift, old_rows.begin() + end + shift + 1,
                                 new_rows.begin() + begin))
