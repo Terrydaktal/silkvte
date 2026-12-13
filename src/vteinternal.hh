@@ -68,6 +68,7 @@ static_assert(CHAR_BIT == 8, "Weird");
 #include "pty.hh"
 #include "utf8.hh"
 
+#include <array>
 #include <list>
 #include <queue>
 #include <optional>
@@ -752,6 +753,7 @@ public:
                 cairo_rectangle_int_t rect{};
                 int amount{};
                 int clipped_height{};
+                bool wheel{};
         };
         struct LiveScrollAnimation {
                 vte::Freeable<cairo_surface_t> outgoing;
@@ -761,7 +763,17 @@ public:
                 double distance{};
                 double velocity{};
                 int64_t last_time{};
+                int64_t wheel_duration{};
+                double wheel_tangent{};
         };
+        using RepaintRows = std::array<uint64_t, 256>;
+        struct ReportedWheel {
+                RepaintRows before{};
+                int direction{};
+                unsigned reports{};
+                int64_t deadline{};
+        };
+        ReportedWheel m_reported_wheel{};
         bool m_live_scroll_enabled{g_strcmp0(g_getenv("VTE_SMOOTH_SCROLL"), "1") == 0};
         unsigned int m_live_scroll_acceleration_ms{70};
         unsigned int m_live_scroll_deceleration_ms{70};
@@ -1194,6 +1206,10 @@ public:
         void draw(cairo_region_t const* region) noexcept;
 #if VTE_GTK == 3
         bool live_scroll_allowed() const noexcept;
+        void note_reported_wheel(int direction, unsigned reports) noexcept;
+        void resolve_reported_wheel() noexcept;
+        bool prepare_live_scroll_frame() noexcept;
+        void render_live_scroll_frame() noexcept;
         void queue_live_scroll(int top, int bottom, int left, int right, int amount) noexcept;
         void reset_live_scroll() noexcept;
         int live_scroll_backlog_pixels() const noexcept;
