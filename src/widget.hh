@@ -788,7 +788,7 @@ private:
 #if VTE_GTK == 3
         unsigned read_modifiers_from_gdk(GdkEvent* event) const noexcept;
         MouseEvent mouse_event_from_gdk(GdkEvent* event) const /* throws */;
-        std::optional<ScrollEvent> scroll_event_from_gdk(GdkEvent* event) const;
+        std::optional<ScrollEvent> scroll_event_from_gdk(GdkEvent* event);
 #elif VTE_GTK == 4
         MouseEvent mouse_event_from_gesture_click(EventBase::Type type,
                                                   GtkGestureClick* gesture,
@@ -812,6 +812,14 @@ private:
 #if VTE_GTK == 3
         /* Event window */
         GdkWindow *m_event_window;
+        struct WheelNotch {
+                vte::glib::RefPtr<GdkDevice> device;
+                guint32 time{};
+                int direction{};
+                double units{1.};
+        };
+        WheelNotch m_wheel_notch{};
+        gulong m_wheel_notch_handler{};
 #endif
 
         vte::glib::RefPtr<GtkSettings> m_settings{nullptr};

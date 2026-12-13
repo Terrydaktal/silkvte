@@ -22,6 +22,7 @@
 
 #include <sys/wait.h> // for W_EXITCODE
 
+#include <cmath>
 #include <exception>
 #include <new>
 #include <stdexcept>
@@ -1817,13 +1818,29 @@ Widget::notify_termprops_changed(int const* props,
 #if VTE_GTK == 3
 
 std::optional<ScrollEvent>
-Widget::scroll_event_from_gdk(GdkEvent* event) const
+Widget::scroll_event_from_gdk(GdkEvent* event)
 {
-        /* Ignore emulated scroll events, see
-         * https://gitlab.gnome.org/GNOME/vte/-/issues/2561
-         */
-        if (gdk_event_get_pointer_emulated(event))
+        auto const source = gdk_event_get_source_device(event);
+        auto const mouse = source && gdk_device_get_source(source) == GDK_SOURCE_MOUSE;
+        auto const time = gdk_event_get_time(event);
+        auto& notch = m_wheel_notch;
+        auto const direction = std::exchange(notch.direction, 0);
+        if (gdk_event_get_pointer_emulated(event)) {
+                /* GTK3 on Wayland can pair a discrete wheel click with a
+                 * smooth axis distance. Keep the click as a hint only, so
+                 * the pair never generates two independent events. */
+                GdkScrollDirection dir{};
+                if (mouse && gdk_event_get_scroll_direction(event, &dir) &&
+                    (dir == GDK_SCROLL_UP || dir == GDK_SCROLL_DOWN)) {
+                        if (notch.device.get() != source) {
+                                notch.device = vte::glib::make_ref(source);
+                                notch.units = 1.;
+                        }
+                        notch.time = time;
+                        notch.direction = dir == GDK_SCROLL_UP ? -1 : 1;
+                }
                 return std::nullopt;
+        }
 
         auto kind = ScrollEvent::Kind::eWHEEL;
         auto dx = double{}, dy = double{};
@@ -1843,9 +1860,19 @@ Widget::scroll_event_from_gdk(GdkEvent* event) const
         } else if (gdk_event_is_scroll_stop_event(event)) {
                 kind = ScrollEvent::Kind::eSTOP;
         } else {
-                auto const source = gdk_event_get_source_device(event);
-                if (!source || gdk_device_get_source(source) != GDK_SOURCE_MOUSE)
+                if (!mouse) {
                         kind = ScrollEvent::Kind::ePRECISE;
+                } else if (notch.device.get() == source && notch.time == time && dy * direction >= 1.) {
+                        /* A 15-degree notch arrives as 1.5 smooth units.
+                         * Counting that fraction makes alternate clicks send
+                         * two reports. Learn the unit from single clicks so
+                         * that a batched pair can still move two steps. */
+                        if (dy * direction < 2.)
+                                notch.units = std::abs(dy);
+                        auto const steps = dy / notch.units;
+                        if (_vte_double_equal(steps, std::round(steps)))
+                                dy = std::round(steps);
+                }
         }
 
         return ScrollEvent{read_modifiers_from_gdk(event), dx, dy, kind};
@@ -1887,6 +1914,20 @@ Widget::map() noexcept
 #if VTE_GTK == 3
         if (m_event_window)
                 gdk_window_show_unraised(m_event_window);
+
+        /* GTK may route the emulated notch to the toplevel and its smooth
+         * partner to the terminal. Observe the former without handling it
+         * or interfering with window shortcuts. */
+        auto const root = gtk_widget_get_toplevel(m_widget);
+        if (GTK_IS_WINDOW(root))
+                m_wheel_notch_handler = g_signal_connect_object(
+                        root, "scroll-event",
+                        G_CALLBACK(+[](GtkWidget*, GdkEventScroll* scroll, VteTerminal* terminal) noexcept -> gboolean {
+                                auto const event = reinterpret_cast<GdkEvent*>(scroll);
+                                if (gdk_event_get_pointer_emulated(event))
+                                        Widget::from_terminal(terminal)->scroll_event_from_gdk(event);
+                                return FALSE;
+                        }), m_widget, G_CONNECT_DEFAULT);
 #endif
         terminal()->widget_map();
 }
@@ -2431,6 +2472,11 @@ Widget::unmap() noexcept
         m_terminal->widget_unmap();
 
 #if VTE_GTK == 3
+        if (m_wheel_notch_handler) {
+                g_signal_handler_disconnect(gtk_widget_get_toplevel(m_widget), m_wheel_notch_handler);
+                m_wheel_notch_handler = 0;
+        }
+        m_wheel_notch = {};
         if (m_event_window)
                 gdk_window_hide(m_event_window);
 #endif
