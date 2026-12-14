@@ -383,6 +383,15 @@ Terminal::invalidate_rows(vte::grid::row_t row_start,
         /* Always add at least VTE_LINE_WIDTH pixels so the outline block cursor fits */
         rect.y = row_to_pixel(row_start) - std::max(cell_overflow_top(), VTE_LINE_WIDTH);
         int yend = row_to_pixel(row_end + 1) + std::max(cell_overflow_bottom(), VTE_LINE_WIDTH);
+        /* More characters can arrive between two changes of pixel offset.
+         * Invalidate their displaced position as well as their grid cells. */
+        if (!m_live_scroll_animation.wheel_duration && m_live_scroll_last_offset > 0) {
+                auto const area = m_live_scroll_animation.rect;
+                auto const bottom = area.y + area.height - m_border.top;
+                auto const scale = m_live_scroll_geometry.scale;
+                if (yend < bottom)
+                        yend = std::min(bottom, yend + (m_live_scroll_last_offset + scale - 1) / scale);
+        }
         rect.height = yend - rect.y;
 
 	_vte_debug_print (vte::debug::category::UPDATES,
