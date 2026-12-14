@@ -280,6 +280,13 @@ merge_environ(char** envp /* consumed */,
         g_hash_table_replace(table, g_strdup("VTE_VERSION"), g_strdup_printf("%u", VTE_VERSION_NUMERIC));
         g_hash_table_replace(table, g_strdup("COLORTERM"), g_strdup("truecolor"));
 
+#if VTE_GTK == 3
+        // Distinguish the synchronized renderer from stock VTE with the same TERM.
+        g_hash_table_replace(table, g_strdup("SILKVTE_SYNC"), g_strdup("1"));
+#else
+        g_hash_table_remove(table, "SILKVTE_SYNC");
+#endif
+
         /* We need to put the working directory also in PWD, so that
          * e.g. bash starts in the right directory if @directory is a symlink.
          * See bug #502146 and #758452.
