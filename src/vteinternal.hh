@@ -69,6 +69,7 @@ static_assert(CHAR_BIT == 8, "Weird");
 #include "utf8.hh"
 
 #include <array>
+#include <cmath>
 #include <list>
 #include <queue>
 #include <optional>
@@ -753,6 +754,7 @@ public:
                 cairo_rectangle_int_t rect{};
                 int amount{};
                 int clipped_height{};
+                int insert_rows{};
                 bool wheel{};
                 bool redraw{};
                 int padding_rows{};
@@ -779,6 +781,15 @@ public:
                         int initial_offset{};
                         int appended{}; // extra travel queued during the reveal
                 } preview{};
+                int insert_bottom{};  // final top of the displaced prompt, in widget coordinates
+                int insert_mask{};    // replaced preview above the old prompt, in device pixels
+
+                int remaining_mask(int offset) const noexcept
+                {
+                        if (!insert_mask || offset >= 0)
+                                return 0;
+                        return int(std::lround(double(insert_mask) * offset / strip_offset));
+                }
 
                 /* The padding below the last line is available for drawing
                  * only. Keep it out of displacement and momentum calculations. */

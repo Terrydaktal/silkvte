@@ -4395,6 +4395,55 @@ matches_insert_shift(RepaintRows const& before, RepaintRows const& after,
         return false;
 }
 
+struct InlineInsert {
+        int top;
+        int shift;
+        int replaced;
+};
+
+/* While an inline TUI is filling the screen, its last tool can become
+ * history and another tool can appear in the same paint. Locate the
+ * displaced prompt and usage line independently of the scroll command. */
+std::optional<InlineInsert>
+opening_insert(RepaintRows const& before, RepaintRows const& after,
+               int rows, int cursor) noexcept
+{
+        auto const layout = [](RepaintRows const& frame, int row) {
+                return frame[row] && !frame[row - 1] && !frame[row - 2] &&
+                        !frame[row + 1] && frame[row + 2];
+        };
+        if (cursor < 6 || cursor + 2 >= rows || before[rows - 1] || after[rows - 1] ||
+            !layout(after, cursor) || before[cursor] == after[cursor])
+                return {};
+
+        for (int old = cursor - 1; old >= 5; --old) {
+                if (before[old] != after[cursor] || before[old + 2] != after[cursor + 2] ||
+                    !layout(before, old))
+                        continue;
+
+                /* A finished paragraph can occupy the same position as an
+                 * activity line. Keep it visible. Include both blanks above
+                 * the prompt so a new wrapped line continues the same edge. */
+                if (std::equal(before.begin(), before.begin() + old - 2, after.begin()))
+                        return InlineInsert{old - 2, cursor - old, 0};
+
+                /* The blank above the activity line separates both tools
+                 * from the UI. Begin uncovering the result at the first
+                 * rewritten preview row, above the prompt's actual travel. */
+                auto const gap = old - 4;
+                if (!before[old - 3] || before[gap] || !after[cursor - 3] ||
+                    after[cursor - 4] || !after[cursor - 5])
+                        return {};
+                auto first = gap;
+                while (first && before[first - 1])
+                        --first;
+                while (first < gap && before[first] == after[first])
+                        ++first;
+                return InlineInsert{gap, cursor - old, gap - first};
+        }
+        return {};
+}
+
 /* With room below its prompt, an inline TUI can reserve rows with reverse
  * index and then write the streamed preview back into those very rows.
  * A glyph row that stayed put instead of moving with the insert must not
@@ -10873,6 +10922,9 @@ Terminal::resolve_output_scroll() noexcept
          * describes the composer. Prefer verified transcript motion. */
         auto const lower_insert = pending.amount < 0 && rect.y > m_border.top &&
                 rect.y + rect.height >= m_border.top + m_row_count * m_cell_height;
+        auto const end = before.begin() + m_row_count;
+        auto const fills_blank_rows = lower_insert &&
+                std::none_of(end + pending.amount, end, [](auto row) { return row != 0; });
         /* An identical first row (often a repeated separator) can mask the
          * start of a long transcript scroll. Do not let the lower insert
          * cancel the motion confirmed over most of the screen. */
@@ -10930,14 +10982,43 @@ Terminal::resolve_output_scroll() noexcept
                 return true;
         }
 
+        /* tmux can reserve the entire screen on the first input, or
+         * repaint without a scroll command inside a synchronized frame. */
+        auto const opening = m_sync_complete && (!pending.amount ||
+                (pending.amount < 0 && rect.y == m_border.top && rect.height >= m_row_count * m_cell_height));
+        if (!move.amount && !scrolling_up && (lower_insert || opening)) {
+                if (auto insert = opening_insert(before, after, m_row_count, cursor_row)) {
+                        pending = {};
+                        m_live_scroll_pending_invalid = false;
+                        queue_live_scroll(insert->top, m_row_count - 1, 0, m_column_count - 1, -insert->shift);
+                        pending.insert_rows = insert->shift;
+                        pending.replaced_rows = insert->replaced;
+                        pending.redraw = true;
+                        return true;
+                }
+        }
+
         if (lower_insert && !m_live_scroll_pending_invalid) {
                 auto const top = (rect.y - m_border.top) / m_cell_height;
                 auto const count = -pending.amount;
                 if (auto shift = repainted_insert_shift(before, after, m_row_count, top, count)) {
                         pending = {};
-                        if (*shift)
+                        if (*shift) {
                                 queue_live_scroll(top + count, m_row_count - 1, 0, m_column_count - 1, -*shift);
+                                if (fills_blank_rows) {
+                                        pending.insert_rows = *shift;
+                                        pending.redraw = true;
+                                }
+                        }
                         return true;
+                }
+                /* An inline result can push the prompt down into unused rows.
+                 * Only the prompt moves. The new lines above it already have
+                 * their final positions. Keep ordinary scrolling when the
+                 * insert would push existing text off the screen. */
+                if (fills_blank_rows && matches_insert_shift(before, after, m_row_count, top, count)) {
+                        pending.insert_rows = count;
+                        pending.redraw = true;
                 }
         }
 
@@ -11150,11 +11231,21 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
                         rect.y -= strip_height - rect.height;
                 rect.height = strip_height;
         }
+        auto const scale = m_live_scroll_geometry.scale;
+        auto const offset = double(pixel_offset) / scale;
+        /* Uncover the inserted rows from the top as the prompt descends.
+         * When replacing a preview, the edge travels farther than the
+         * prompt. Both reach the separator on the same frame. */
+        auto const separator = animation.insert_mask && pixel_offset < 0 ? m_live_scroll_geometry.cell_height / 2 : 0;
+        auto const exposed = animation.insert_bottom && pixel_offset < 0
+                ? std::max(0., animation.insert_bottom - rect.y + offset) : 0.;
+        auto const reveal = std::max(0., exposed - double(animation.remaining_mask(pixel_offset)) / scale);
+        auto const footer = exposed + separator;
         cairo_save(cr);
         cairo_set_operator(cr, op);
         if (pixel_offset) {
                 cairo_rectangle(cr, 0, 0, m_live_scroll_geometry.width, m_live_scroll_geometry.height);
-                cairo_rectangle(cr, rect.x, rect.y, rect.width, rect.height);
+                cairo_rectangle(cr, rect.x, rect.y + reveal, rect.width, rect.height - reveal);
                 cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
                 cairo_clip(cr);
         }
@@ -11165,15 +11256,29 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
         if (!pixel_offset)
                 return;
 
+        if (footer > reveal) {
+                /* Glyphs can extend a pixel into a blank cell. Sample and
+                 * join at the middle of the separator so no part of the
+                 * last line travels with the prompt. */
+                cairo_save(cr);
+                cairo_set_operator(cr, op);
+                cairo_rectangle(cr, rect.x, rect.y + reveal, rect.width, footer - reveal);
+                cairo_clip(cr);
+                cairo_translate(cr, 0, rect.y + reveal);
+                cairo_scale(cr, 1, footer - reveal);
+                cairo_set_source_surface(cr, m_live_scroll_frame.get(), 0, -(animation.insert_bottom + separator));
+                cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
+                cairo_paint(cr);
+                cairo_restore(cr);
+        }
+
         /* The new frame enters at one edge while the retained strip leaves at the other. */
-        auto const scale = m_live_scroll_geometry.scale;
-        auto const offset = double(pixel_offset) / scale;
         auto const outgoing_height = std::min(std::abs(offset), double(rect.height));
         auto const outgoing_top = offset > 0 ? rect.y : rect.y + rect.height - outgoing_height;
-        auto const current_top = offset > 0 ? rect.y + outgoing_height : rect.y;
+        auto const current_top = rect.y + (offset > 0 ? outgoing_height : footer);
         cairo_save(cr);
         cairo_set_operator(cr, op);
-        cairo_rectangle(cr, rect.x, current_top, rect.width, rect.height - outgoing_height);
+        cairo_rectangle(cr, rect.x, current_top, rect.width, rect.height - outgoing_height - footer);
         cairo_clip(cr);
         if (animation.reveal_rows && pixel_offset > 0 && !strip_height) {
                 /* Reveal a whole incoming row at once. During a burst, skip
@@ -11395,14 +11500,31 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                 /* Keep momentum if the composer changes height. An upward
                  * scroll only retains pixels from the top edge. For downward
                  * movement it is the bottom edge that must stay fixed. */
-                auto const& old = m_live_scroll_animation.rect;
+                auto const& previous = m_live_scroll_animation;
+                auto const& old = previous.rect;
+                auto const insert_height = pending.insert_rows * geometry.cell_height;
                 auto const same_edge = !pending.wheel && rect.x == old.x && rect.width == old.width &&
                         (pending.amount > 0 ? rect.y == old.y : rect.y + rect.height == old.y + old.height);
                 if (offset && ((!same_edge && !gdk_rectangle_equal(&rect, &old)) ||
-                               pending.wheel != bool(m_live_scroll_animation.wheel_duration) ||
+                               pending.wheel != bool(previous.wheel_duration) ||
                                (!pending.wheel && (offset < 0) != (pending.amount < 0)))) {
                         m_live_scroll_animation = {};
                         offset = 0;
+                }
+                /* Successive appends share one moving edge. Keep clipping
+                 * unfinished rows of the previous result when more arrive. */
+                auto const insert_bottom = pending.amount < 0 && insert_height ? rect.y + insert_height : 0;
+                int insert_mask = 0;
+                if (insert_bottom) {
+                        auto const replaced = pending.replaced_rows * geometry.cell_height;
+                        auto first = rect.y - replaced;
+                        insert_mask = std::max(0, replaced * geometry.scale + offset);
+                        if (offset < 0 && previous.insert_bottom == rect.y) {
+                                first = std::min(first, old.y);
+                                insert_mask = std::max(insert_mask, previous.remaining_mask(offset));
+                        }
+                        rect.height += rect.y - first;
+                        rect.y = first;
                 }
                 auto const pixels = pending.amount * geometry.cell_height * geometry.scale;
                 auto const total_offset = offset + pixels;
@@ -11411,7 +11533,7 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                  * large redraw (e.g. a completion report) must transition
                  * from the old image instead of skipping its first rows. */
                 auto const backlog = live_scroll_backlog_pixels();
-                auto const layout_change = pending.redraw && pixels > backlog;
+                auto const layout_change = pending.redraw && std::abs(pixels) > backlog;
                 /* Retain up to one extra screen only when a wheel burst
                  * overtakes the animation. Dropping the excess here jumps
                  * straight past rows before the new speed takes effect. */
@@ -11439,6 +11561,8 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                                 ? m_live_scroll_animation.velocity : 0.;
                         auto next = LiveScrollAnimation{std::move(strip), rect, y, initial_offset,
                                                         std::min(distance, double(limit)), velocity, now};
+                        next.insert_bottom = insert_bottom;
+                        next.insert_mask = insert_mask;
                         if (pending.padding_rows)
                                 prepare_live_reveal(next, pending, offset, skipped != 0);
                         if (pending.wheel)

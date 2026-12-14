@@ -149,6 +149,129 @@ check_insert(gconstpointer data)
         gtk_widget_destroy(window);
 }
 
+/* The command heading must appear before its output. Every pixel already
+ * exposed above the moving prompt must be at its final grid position, even
+ * when a second batch arrives before the first one finishes. */
+static void
+check_insert_reveal(gconstpointer data)
+{
+        int const batches = GPOINTER_TO_INT(data);
+        VteTerminal* terminal = VTE_TERMINAL(vte_terminal_new());
+        GtkWidget* window = make_window(terminal);
+        int const height = cell_height_pixels(terminal);
+        int const x = 2 * vte_terminal_get_char_width(terminal);
+        int const travel = batches * 4 * height;
+        int header = -1, prompt = -1, distance = 0;
+        gboolean intermediate = FALSE, appended = FALSE;
+        gint64 const deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+        vte_terminal_feed(terminal, "\033[5;1H" GREEN "message\r\n" BLUE "Working"
+                          "\r\n> prompt\r\nmodel usage\033[7;4H", -1);
+
+        while (distance < travel && g_get_monotonic_time() < deadline) {
+                if (!g_main_context_iteration(NULL, FALSE)) {
+                        g_usleep(1000);
+                        continue;
+                }
+                g_autoptr(GdkPixbuf) strip = pixel_strip(window, x);
+                int const green = marker_y(strip, 1);
+                int const blue = marker_y(strip, 2);
+                if (prompt < 0) {
+                        if (green < 0 || blue < 0)
+                                continue;
+                        header = green;
+                        prompt = blue;
+                        vte_terminal_feed(terminal, INSERT "\033[6;1H" RED "Ran\r\n" GREEN "line 1\r\n"
+                                          RED "line 2\r\n" GREEN "more lines\033[11;4H", -1);
+                        continue;
+                }
+                g_assert_cmpint(green, ==, header);
+                g_assert_cmpint(blue - prompt, >=, distance);
+                g_assert_cmpint(blue - prompt, <=, travel);
+                distance = blue - prompt;
+                intermediate |= distance % height != 0;
+                for (int y = prompt; y < blue; ++y) {
+                        const guchar* p = gdk_pixbuf_read_pixels(strip) + y * gdk_pixbuf_get_rowstride(strip);
+                        g_assert_cmpint(p[((y - prompt) / height) % 2], ==, 255);
+                }
+                if (batches == 2 && !appended && distance >= height) {
+                        g_assert_cmpint(distance, <, 4 * height);
+                        vte_terminal_feed(terminal, "\033[10;r\033[10;1H\033M\033M\033M\033M\033[r"
+                                          "\033[10;1H" RED "Ran again\r\n" GREEN "line 3\r\n"
+                                          RED "line 4\r\n" GREEN "done\033[15;4H", -1);
+                        appended = TRUE;
+                }
+        }
+        g_assert_cmpint(distance, ==, travel);
+        g_assert_true(intermediate);
+        gtk_widget_destroy(window);
+}
+
+/* A result can replace a two-line preview and move the next tool and
+ * prompt down six rows in one redraw. Only the activity and prompt move.
+ * Both tools must be uncovered at their final positions, in reading order. */
+static void
+check_insert_tools(gconstpointer data)
+{
+        VteTerminal* terminal = VTE_TERMINAL(vte_terminal_new());
+        GtkWidget* window = make_window(terminal);
+        int const height = cell_height_pixels(terminal);
+        int const x = 2 * vte_terminal_get_char_width(terminal);
+        int start = -1, distance = 0, visible = 0;
+        gboolean intermediate = FALSE;
+        gint64 const deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+        vte_terminal_feed(terminal, "\033[10;1Hmessage\033[12;1HStarted\033[14;1HExploring\r\nRead file"
+                          "\033[17;1H" BLUE "Working\033[20;1H> prompt\r\n\r\nmodel usage\033[20;4H", -1);
+
+        while (distance < 6 * height && g_get_monotonic_time() < deadline) {
+                if (!g_main_context_iteration(NULL, FALSE)) {
+                        g_usleep(1000);
+                        continue;
+                }
+                g_autoptr(GdkPixbuf) strip = pixel_strip(window, x);
+                int const blue = marker_y(strip, 2);
+                if (start < 0) {
+                        if (blue < 0)
+                                continue;
+                        start = blue;
+                        g_autofree char* update = g_strconcat(
+                                "\033[?2026h", (char const*)data, "\033[13;1H\033[J\033[14;1H"
+                                RED "Ran\r\n" RED "source\r\n" RED "return\r\n" RED "import\r\n" RED "more"
+                                "\033[20;1H" GREEN "Explored\r\n" GREEN "Read file"
+                                "\033[23;1H" BLUE "Working 2s\033[26;1H> prompt\r\n\r\nmodel usage"
+                                "\033[26;4H\033[?2026l", NULL);
+                        vte_terminal_feed(terminal, update, -1);
+                        continue;
+                }
+                g_assert_cmpint(blue - start, >=, distance);
+                g_assert_cmpint(blue - start, <=, 6 * height);
+                distance = blue - start;
+                int const top = start - 3 * height;
+                int const red = marker_y(strip, 0);
+                int const green = marker_y(strip, 1);
+                if (red >= 0)
+                        g_assert_cmpint(red, ==, top);
+                if (green >= 0)
+                        g_assert_cmpint(green, ==, top + 6 * height);
+                int count = 0;
+                for (int y = 0; y < 8 * height; ++y) {
+                        if (y >= 5 * height && y < 6 * height)
+                                continue;
+                        const guchar* p = gdk_pixbuf_read_pixels(strip) + (top + y) * gdk_pixbuf_get_rowstride(strip);
+                        if (p[y >= 6 * height] == 255 && p[2] == 0) {
+                                g_assert_cmpint(count, ==, y < 5 * height ? y : y - height);
+                                ++count;
+                        }
+                }
+                g_assert_cmpint(count, >=, visible);
+                visible = count;
+                intermediate |= count > 0 && count < 2 * height;
+        }
+        g_assert_cmpint(distance, ==, 6 * height);
+        g_assert_cmpint(visible, ==, 7 * height);
+        g_assert_true(intermediate);
+        gtk_widget_destroy(window);
+}
+
 /* Pi redraws its transcript above two blank rows, a spinner and a fixed
  * composer. Direct output includes a line feed, tmux can repaint instead. */
 static void
@@ -642,6 +765,11 @@ main(int argc, char** argv)
         g_test_add_data_func("/live-scroll/insert/paragraph", GINT_TO_POINTER(3), check_insert);
         g_test_add_data_func("/live-scroll/insert/sync-commit", GINT_TO_POINTER(4), check_insert);
         g_test_add_data_func("/live-scroll/reverse-index", GINT_TO_POINTER(FALSE), check_insert);
+        g_test_add_data_func("/live-scroll/insert/reveal", GINT_TO_POINTER(1), check_insert_reveal);
+        g_test_add_data_func("/live-scroll/insert/append", GINT_TO_POINTER(2), check_insert_reveal);
+        g_test_add_data_func("/live-scroll/insert/tools", "\033[13;r\033[13;1H\033[6T\033[r", check_insert_tools);
+        g_test_add_data_func("/live-scroll/insert/tools-short", "\033[13;r\033[13;1H\033[2T\033[r", check_insert_tools);
+        g_test_add_data_func("/live-scroll/insert/tools-repaint", "", check_insert_tools);
         g_test_add_data_func("/live-scroll/stream/wrap", GINT_TO_POINTER(1), check_stream);
         g_test_add_data_func("/live-scroll/stream/paragraph", GINT_TO_POINTER(2), check_stream);
         g_test_add_data_func("/live-scroll/stream/repaint", GINT_TO_POINTER(-2), check_stream);
