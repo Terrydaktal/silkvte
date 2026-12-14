@@ -4058,7 +4058,6 @@ struct RepaintScroll {
         int top{};
         int bottom{};
         int amount{};
-        int history_end{}; /* Exclusive end of a separately scrolled history region. */
 };
 
 /* A mouse-aware application can repaint its entire viewport instead of
@@ -4121,7 +4120,7 @@ wheel_repaint_scroll(RepaintRows const& before, RepaintRows const& after,
  * Check their list markers and indentation without depending on the labels
  * or the command text. Only inspect these cells for a candidate pair. */
 bool
-matching_list_blocks(Terminal const& terminal, int first, int second) noexcept
+matching_list_blocks(Terminal const& terminal, int first, int second, bool single_line) noexcept
 {
         auto const marker = [&](int row) -> std::pair<int, gunichar> {
                 auto const data = terminal.find_row_data(terminal.m_screen->insert_delta + row);
@@ -4135,10 +4134,31 @@ matching_list_blocks(Terminal const& terminal, int first, int second) noexcept
                 return {};
         };
         auto const heading = marker(first);
+        if (!heading.second || g_unichar_isalnum(heading.second) || heading != marker(second))
+                return false;
+        if (single_line)
+                return true;
         auto const body = marker(first + 1);
-        return heading.second && body.second && body.first > heading.first &&
-               !g_unichar_isalnum(heading.second) && !g_unichar_isalnum(body.second) &&
-               heading == marker(second) && body == marker(second + 1);
+        auto const next = marker(second + 1);
+        if (!body.second || g_unichar_isalnum(body.second) ||
+            body.first <= heading.first || body.first != next.first)
+                return false;
+        /* A result can start with a tree elbow (└) while a wrapped
+         * command uses a vertical line (│) in the same column. */
+        auto const box_drawing = [](gunichar c) { return c >= 0x2500 && c < 0x2580; };
+        return body.second == next.second || (box_drawing(body.second) && box_drawing(next.second));
+}
+
+/* A spinner can change even while the composer stays put. Require two
+ * stationary text rows below the transcript to identify a fixed footer. */
+bool
+fixed_footer(RepaintRows const& before, RepaintRows const& after, int rows, int bottom) noexcept
+{
+        int anchors = 0;
+        for (int row = bottom + 1; row < rows; ++row)
+                if (before[row] && before[row] == after[row] && ++anchors == 2)
+                        return true;
+        return false;
 }
 
 /* A command can gain result lines or be committed along with other commands.
@@ -4157,24 +4177,36 @@ replacement_bottom(Terminal const& terminal, RepaintRows const& before, RepaintR
         while (end < rows && before[end])
                 ++end;
 
-        /* Require a blank separating the commands and the same footer gap. */
-        if (end - source < 3 || end + 2 >= rows || after[end] || !after[end - 1] ||
-            std::find(after.begin() + end - amount, after.begin() + end, 0) == after.begin() + end)
+        if (end + 2 >= rows || after[end] || !after[end - 1])
                 return {};
 
-        /* The old body either moved intact below a revised heading or
-         * stayed in place while another item in the same list finished. */
+        /* A short result can be inserted above a taller command. Its
+         * separator then lies above the newly exposed rows. Find the
+         * last heading from the shared footer gap in the new frame. */
+        auto last_heading = end - 1;
+        while (last_heading > row && after[last_heading - 1])
+                --last_heading;
+        if (last_heading == row)
+                return {};
+
+        /* A single command line has no body to compare. Require another
+         * activity row between it and the fixed footer, so a lone spinner
+         * with the same bullet cannot be mistaken for the command. */
+        auto const single = end == last_heading + 1 || !after[row + 1];
+        auto const require_activity = single || end == source + 1;
+        if (require_activity && (!before[end + 1] || !after[end + 1]))
+                return {};
+        if (!fixed_footer(before, after, rows, end + int(require_activity)))
+                return {};
+
+        /* Two adjacent short commands may share no text at all. Check
+         * their layout when there isn't a whole body moving together. */
         auto const body = before.begin() + source + 1;
-        if (!std::equal(body, before.begin() + end, after.begin() + row + 1) &&
-            (after[source - 1] || !std::equal(body, before.begin() + end, after.begin() + source + 1) ||
-             !matching_list_blocks(terminal, row, source)))
+        if (end - source >= 3 && std::equal(body, before.begin() + end, after.begin() + row + 1))
+                return end - 1;
+        if (!matching_list_blocks(terminal, row, last_heading, single))
                 return {};
-
-        int anchors = 0;
-        for (int i = end + 1; i < rows; ++i)
-                if (before[i] && before[i] == after[i] && ++anchors == 2)
-                        return end - 1;
-        return {};
+        return end - 1;
 }
 
 RepaintScroll
@@ -4228,7 +4260,7 @@ repaint_scroll(Terminal const& terminal, RepaintRows const& before, RepaintRows 
                                          * the overlap. Preserve any actual header. */
                                         while (start > 0 && after[start - 1] == before[start - 1 + amount])
                                                 --start;
-                                        return {start, *last, amount, heading + amount - 1};
+                                        return {start, *last, amount};
                                 }
                         }
 
@@ -4264,10 +4296,10 @@ repaint_scroll(Terminal const& terminal, RepaintRows const& before, RepaintRows 
         if (ambiguous)
                 return {};
 
-        /* A pair of blank rows crossing the top edge looks stationary.
-         * Include it in the moving region without pulling in a header. */
-        while (best.amount && best.top > 0 && !after[best.top - 1] &&
-               !before[best.top - 1] && !before[best.top - 1 + best.amount])
+        /* Blanks and repeated command headings at the top can look fixed.
+         * Include them only where the verified overlap also matches. */
+        while (best.amount && best.top > 0 && before[best.top - 1] == after[best.top - 1] &&
+               before[best.top - 1 + best.amount] == after[best.top - 1])
                 --best.top;
 
         /* A paragraph break can leave an unchanged blank between the last
@@ -4306,17 +4338,29 @@ repaint_scroll(Terminal const& terminal, RepaintRows const& before, RepaintRows 
                 while (end < bottom && before[end + 1] != after[end + 1])
                         ++end;
                 if (end > best.bottom && end - best.bottom <= best.amount + 1 &&
-                    (end == bottom || !after[end + 1])) {
-                        int anchors = 0;
-                        for (int row = end + 1; row < rows; ++row)
-                                if (before[row] && before[row] == after[row] && ++anchors == 2) {
-                                        best.bottom = end;
-                                        break;
-                                }
-                }
+                    (end == bottom || !after[end + 1]) && fixed_footer(before, after, rows, end))
+                        best.bottom = end;
         }
 
         return best;
+}
+
+/* Allow a changing spinner or shortcut, but require two distinct text rows
+ * (usually the prompt and status) to confirm a downward displacement. */
+bool
+matches_insert_shift(RepaintRows const& before, RepaintRows const& after,
+                     int rows, int top, int shift) noexcept
+{
+        uint64_t anchor = 0;
+        for (int row = top; row + shift < rows; ++row) {
+                if (!before[row] || before[row] != after[row + shift] ||
+                    (shift && before[row] == after[row]))
+                        continue;
+                if (anchor && anchor != before[row])
+                        return true;
+                anchor = before[row];
+        }
+        return false;
 }
 
 /* Inline prompts can briefly move up while an application removes a
@@ -10636,8 +10680,9 @@ Terminal::resolve_output_scroll() noexcept
         if (pending.amount && (rect.x != m_border.left || rect.width != m_column_count * m_cell_width))
                 return true;
 
-        auto const prompt_moved_up = m_modes_private.DEC_TEXT_CURSOR() &&
-                prompt_repositioned(before, after, m_row_count, int(m_screen->cursor.row - m_screen->insert_delta));
+        auto const cursor_row = int(m_screen->cursor.row - m_screen->insert_delta);
+        auto const cursor = m_modes_private.DEC_TEXT_CURSOR() ? cursor_row : -1;
+        auto const prompt_moved_up = cursor >= 0 && prompt_repositioned(before, after, m_row_count, cursor);
         if (prompt_moved_up && defer_live_repaint(60))
                 return false;
 
@@ -10645,6 +10690,36 @@ Terminal::resolve_output_scroll() noexcept
                 previous.rect.y == m_border.top && previous.rect.width == m_column_count * m_cell_width;
         auto const previous_bottom = scrolling_up ? previous.rect.height / m_cell_height - 1 : -1;
         auto move = repaint_scroll(*this, before, after, m_row_count, previous_bottom);
+        /* At the bottom of the screen a streaming preview can be replaced
+         * without moving the prompt. The prompt, status and two blank rows
+         * give us a boundary even when a wrap changed every preview line. */
+        auto const tail = cursor - 3;
+        auto const prompt = tail >= 0 && cursor >= m_row_count / 2 && cursor + 1 < m_row_count &&
+                (before[m_row_count - 1] || (scrolling_up && before[m_row_count - 2])) &&
+                after[cursor] && !after[cursor - 1] && !after[cursor - 2];
+        auto const fixed_prompt = prompt && before[cursor] == after[cursor] &&
+                fixed_footer(before, after, m_row_count, cursor - 1);
+        auto const raised_prompt = prompt && !before[tail] && before[cursor + 1] == after[cursor] &&
+                matches_insert_shift(after, before, m_row_count, cursor, 1);
+        /* When a completed heading wraps onto one fewer line the activity
+         * row and the prompt rise together. Their intervening blanks and
+         * the newly empty last row distinguish this from a new paragraph. */
+        auto const raised_activity = prompt_moved_up && raised_prompt && tail >= 2 &&
+                before[tail + 1] && before[tail - 1] && after[tail] && !after[tail - 1] && after[tail - 2];
+        auto const last_output = raised_activity ? tail - 2 : tail;
+        if (move.amount && !move.top && raised_activity && move.bottom == tail)
+                move.bottom = last_output;
+        if (move.amount && !move.top && prompt && move.bottom < last_output &&
+            last_output - move.bottom <= move.amount + 3 && after[last_output] &&
+            (raised_prompt || (fixed_prompt && after[last_output - 1]))) {
+                /* A paragraph break can leave two blanks before the edited
+                 * tail. Don't cross a stationary panel below the history. */
+                auto row = move.bottom + 1;
+                while (row <= last_output && (!after[row] || before[row] != after[row]))
+                        ++row;
+                if (row > last_output)
+                        move.bottom = last_output;
+        }
         /* The first part of the next redraw can overtake the last part
          * of this one. In that case the longer match may be below the
          * cursor, with a different displacement above it. */
@@ -10663,12 +10738,14 @@ Terminal::resolve_output_scroll() noexcept
             move.bottom >= m_row_count / 2 &&
             rect.y >= m_border.top + (move.bottom + 1 - move.amount) * m_cell_height)
                 move.top = 0;
-        /* Direct terminals get a scroll command ending immediately above
-         * the live block. Include its separately repainted rows only when
-         * the old block reappears inside that exact scroll region. */
-        auto const history_only = move.history_end && move.amount == pending.amount &&
+        /* A partial scroll command describes only the committed history.
+         * If the same displacement continues through the repainted preview,
+         * move both together, stopping above the independently fixed footer. */
+        auto const history_only = move.amount == pending.amount && pending.amount > 0 &&
                 rect.y == m_border.top + move.top * m_cell_height &&
-                rect.height == (move.history_end - move.top) * m_cell_height;
+                rect.height <= (move.bottom + 1 - move.top) * m_cell_height &&
+                (fixed_footer(before, after, m_row_count, move.bottom) ||
+                 (raised_prompt && move.bottom == last_output));
         if (move.amount && (history_only || !pending.amount ||
                             (move.top == 0 && (pending.amount < 0 || m_live_scroll_pending_invalid)))) {
                 pending = {};
@@ -10695,13 +10772,9 @@ Terminal::resolve_output_scroll() noexcept
          * include a changing status line. Require two stationary text rows
          * below the matched transcript before clipping the command. */
         if (pending.amount > 0 && move.amount == pending.amount && move.top == 0 &&
-            rect.y == m_border.top && rect.height >= (m_row_count - 1) * m_cell_height + 1) {
-                int anchors = 0;
-                for (int row = move.bottom + 1; row < m_row_count; ++row)
-                        if (before[row] && before[row] == after[row])
-                                ++anchors;
-                if (anchors >= 2)
-                        pending.clipped_height = (move.bottom + 1) * m_cell_height;
+            rect.y == m_border.top && rect.height >= (m_row_count - 1) * m_cell_height + 1 &&
+            fixed_footer(before, after, m_row_count, move.bottom)) {
+                pending.clipped_height = (move.bottom + 1) * m_cell_height;
         }
         return true;
 }
