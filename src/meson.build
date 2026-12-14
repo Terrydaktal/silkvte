@@ -1045,6 +1045,17 @@ if get_option('gtk3')
   )
   test('test-live-scroll-gtk3', test_live_scroll,
        env: ['VTE_SMOOTH_SCROLL=1', 'GDK_SCALE=1', 'NO_AT_BRIDGE=1'])
+
+  if host_machine.system() == 'linux'
+    motion_test = executable('test-scroll-motion-gtk3', 'scroll-motion-test.c',
+      dependencies: [libvte_gtk3_dep, libm_dep, cxx.find_library('dl')],
+      export_dynamic: true, install: false)
+    foreach scale : ['1', '2']
+      test('scroll-motion-' + scale + 'x', motion_test, timeout: 60, is_parallel: false,
+           env: ['VTE_SMOOTH_SCROLL=1', 'NO_AT_BRIDGE=1', 'GDK_SCALE=' + scale,
+                 'SCROLL_FIXTURES=' + meson.current_source_dir() / 'scroll-fixtures'])
+    endforeach
+  endif
 endif
 
 # Run unit tests
