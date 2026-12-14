@@ -18,35 +18,40 @@ With the [build dependencies](#try-it-without-installing) installed, run
 
 ## Side-by-side comparisons
 
-The left pane scrolls in whole rows. The right pane uses SilkVTE’s smooth
-scrolling. Both run the same build. For each agent, the two panes replay
-the same recorded session on a shared clock. The previews run at up to
-90 fps. The full videos are 120 fps.
+Each preview replays the same session in both panes on a shared clock.
+The left pane scrolls in whole rows. The right pane uses SilkVTE's smooth
+scrolling. The previews run at up to 90 fps and the full videos at 120 fps.
 
 ### Codex in tmux
 
-Codex investigates why Ember, a Python log viewer, freezes when scrolling
-through 50,000 lines. Watch the patch move into history as the tests and
-before-and-after timings appear. The benchmark measures Ember’s rendering
-time. Both panes show the same results.
+Codex investigates why Ember, a Python log viewer, colours all 50,000
+lines on every wheel step when only 32 are visible. Around **7 seconds**,
+watch the green patch enter the screen.
 
 The demo uses scripted model responses. Codex applies the patch and runs
-the tests and benchmark in a disposable project.
+the tests and benchmark in a disposable project. The timings measure how
+long Ember takes to format each frame before the terminal draws it.
 
-![Codex patches Ember to colour only the 32 visible lines and compares the benchmark results in tmux.](doc/codex-tmux-284fd979.webp)
+![Codex patches Ember to colour only the 32 visible lines and compares the benchmark results in tmux.](doc/codex-tmux-1937bf0e.webp)
 
-[Download the Codex comparison (24 seconds, 120 fps)](doc/codex-tmux-6d774da2.mp4?raw=true)
+[Download the Codex comparison (22 seconds, 120 fps)](doc/codex-tmux-9ebae0d3.mp4?raw=true)
+
+[Compare earlier and updated SilkVTE on the same Codex run (22 seconds, 120 fps)](doc/codex-before-after-8a21b72b.mp4?raw=true).
+Both panes use smooth scrolling. At **7.2 seconds**, watch how far the
+patch jumps on the left while the first few lines enter on the right.
 
 ### Pi with Qwen4
 
 Pi uses Qwen4 35B A3B at `xhigh` to turn audio samples into terminal
-waveforms. The preview loops through the full 16-second session, from the
-opening prompt to the three waveforms. Follow the first line of `wave.mjs`
-as Pi writes the rest of the function above the status bar.
+waveforms. Both panes replay the same 16 seconds of Pi output.
 
-![Pi streams a JavaScript waveform function, runs the tests and prints the waveforms in both panes.](doc/pi-qwen4-c28e5db3.webp)
+Around **1.6 seconds**, follow the `read_file` block for `demo.mjs` as
+the next two results arrive. It jumps up several rows on the left and
+glides up the screen on the right.
 
-[Download the Pi comparison (16 seconds, 120 fps)](doc/pi-qwen4-9ab18c59.mp4?raw=true)
+![Pi reads three files and writes a waveform function with standard scrolling on the left and SilkVTE smooth scrolling on the right.](doc/pi-qwen4-05b7a5ce.webp)
+
+[Download the Pi comparison (16 seconds, 120 fps)](doc/pi-qwen4-403d4525.mp4?raw=true)
 
 ### Mouse wheel scrolling through Codex history
 
