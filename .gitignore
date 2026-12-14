@@ -11,3 +11,12 @@ __pycache__/
 /subprojects/fast_float/
 /subprojects/fmt/
 /subprojects/simdutf/
+
+# Source exports and build identities generated outside Meson's build tree.
+/SOURCE-VERSION
+/SOURCE-COMMIT
+/SOURCE-VERSION.json
+/BUILD-VERSION
+/BUILD-VERSION.json
+/BUILD-ID
+/dist/

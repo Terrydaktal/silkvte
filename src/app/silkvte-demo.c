@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: LGPL-3.0-or-later */
 
-#include <vte/vte.h>
+#include "../silkvte-version.h"
 
 /* These controls are private to the GTK 3 renderer and the Xfce integration. */
 extern void vte_terminal_set_xfce_smooth_scroll_output(VteTerminal*, gboolean, guint, guint, guint);
@@ -133,6 +133,10 @@ pane(Demo* demo, guint index)
 int
 main(int argc, char** argv)
 {
+        if (argc == 2 && g_str_equal(argv[1], "--version")) {
+                g_print("%s\n", silkvte_get_build_identity());
+                return 0;
+        }
         gtk_init(&argc, &argv);
         Demo demo = {0};
         GtkWidget* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);

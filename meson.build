@@ -779,9 +779,24 @@ config_sources = [
   ),
 ]
 
+# Compile the identity into the library that actually renders the text. Only
+# this small translation unit needs to be rebuilt for a new build number.
+silkvte_identity = custom_target(
+  'silkvte-build-identity',
+  output: ['silkvte-identity.c', 'BUILD-VERSION', 'BUILD-ID', 'SOURCE-VERSION',
+           'SOURCE-COMMIT', 'BUILD-VERSION.json', 'SOURCE-VERSION.json'],
+  command: [python, files('scripts/fork_version.py'), 'identity',
+            '--upstream', vte_version, '--output', '@OUTPUT0@'],
+  depend_files: files('FORK-BASE', 'FORK-VERSION', 'ARCHIVE-COMMIT'),
+  build_always_stale: true,
+)
+
 # Subdirs
 
 subdir('src')
+if get_option('tests') and not meson.is_subproject()
+  test('fork-version', python, args: files('tests/test-fork-version.py'))
+endif
 subdir('bindings')
 if not meson.is_subproject()
   subdir('po')

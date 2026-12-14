@@ -296,6 +296,8 @@ libvte_common_sources = base16_sources + color_lightness_sources + cairo_glue_so
   'xtermcap.hh',
 )
 
+libvte_common_sources += [silkvte_identity[0]]
+
 libvte_gtk3_drawing_sources = files(
   'drawing-cairo.cc',
   'drawing-cairo.hh',

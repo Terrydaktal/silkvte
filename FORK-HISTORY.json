@@ -1,0 +1,8 @@
+{
+  "schema_version": 2,
+  "format": "UPSTREAM-forkREBASES.HISTORY_REWRITES.COMMITS-BUILD",
+  "basis": "First SilkVTE fork of GNOME VTE 0.84.1. The initial import and routine amendments do not count as ports or full history rewrites.",
+  "initial_rebases": 0,
+  "initial_history_rewrites": 0,
+  "events": []
+}

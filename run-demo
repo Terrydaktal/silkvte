@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")"
 
-if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+if [ "${1:-}" != --version ] && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
   echo 'SilkVTE needs a graphical session. Run this command from a desktop terminal.' >&2
   exit 1
 fi
@@ -17,4 +17,4 @@ if [ ! -f "$build/build.ninja" ]; then
   meson setup "$build" -Dgtk4=false -Dgir=false -Dvapi=false -Dglade=false -Dtests=false
 fi
 meson compile -C "$build" silkvte-demo
-exec "./$build/src/app/silkvte-demo"
+exec "./$build/src/app/silkvte-demo" "$@"

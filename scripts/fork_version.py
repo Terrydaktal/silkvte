@@ -1,0 +1,437 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""SilkVTE public and internal versions, following the Xfce fork counters."""
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime
+from datetime import timezone
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+RELEASE = re.compile(
+    r"([0-9][0-9A-Za-z.+-]{0,39})-fork(0|[1-9][0-9]*)"
+    r"\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+)
+UPSTREAM = re.compile(r"[0-9][0-9A-Za-z.+-]{0,39}")
+NUMBER = re.compile(r"0|[1-9][0-9]{0,11}")
+COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+LIMIT = 999_999_999_999
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.check_output(
+        ["git", "-C", str(root), *args],
+        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        text=True,
+    ).strip()
+
+
+def compose(upstream: str, rebases: int, rewrites: int, count: int) -> str:
+    if UPSTREAM.fullmatch(upstream) is None or any(
+        type(value) is not int or value < 0 for value in (rebases, rewrites, count)
+    ):
+        raise ValueError("upstream version and nonnegative fork counters are required")
+    return f"{upstream}-fork{rebases}.{rewrites}.{count}"
+
+
+def base_version(root: Path):
+    text = (root / "FORK-VERSION").read_text().strip()
+    match = RELEASE.fullmatch(text)
+    if match is None or match[4] != "0":
+        raise ValueError("FORK-VERSION must contain UPSTREAM-forkREBASES.REWRITES.0")
+    return text, match[1], int(match[2]), int(match[3])
+
+
+def validate_info(info: dict, upstream: str, rebases: int, rewrites: int):
+    match = RELEASE.fullmatch(info["source_version"])
+    if (
+        match is None
+        or match[1] != upstream
+        or int(match[2]) != rebases
+        or int(match[3]) != rewrites
+        or not isinstance(info["source_commit"], str)
+        or COMMIT.fullmatch(info["source_commit"]) is None
+        or type(info["dirty"]) is not bool
+    ):
+        raise ValueError("invalid or mismatched exported source provenance")
+
+
+def public_version(info: dict) -> str:
+    match = RELEASE.fullmatch(info["source_version"])
+    if not match:
+        raise ValueError("public versions need full fork history or a numbered source export")
+    return f"0.0.{match[4]}"
+
+
+def provenance(info: dict) -> str:
+    return f"{info['source_version']}+g{info['source_commit'][:12]}" + (
+        ".dirty" if info["dirty"] else ""
+    )
+
+
+def source(root: Path) -> dict:
+    root = root.resolve()
+    original, upstream, rebases, rewrites = base_version(root)
+    if not (root / ".git").exists():
+        archive = root / "ARCHIVE-COMMIT"
+        archive_id = archive.read_text().strip() if archive.is_file() else ""
+        json_file = root / "SOURCE-VERSION.json"
+        version_file = root / "SOURCE-VERSION"
+        commit_file = root / "SOURCE-COMMIT"
+        if json_file.exists():
+            info = json.loads(json_file.read_text())
+            info = {
+                key: info[key] for key in ("source_version", "source_commit", "dirty")
+            }
+            validate_info(info, upstream, rebases, rewrites)
+            if version_file.exists() or commit_file.exists():
+                if (
+                    version_file.read_text().strip() != provenance(info)
+                    or commit_file.read_text().strip() != info["source_commit"]
+                ):
+                    raise ValueError("text and JSON source provenance disagree")
+        elif version_file.exists() or commit_file.exists():
+            version = version_file.read_text().strip()
+            release, marker, identity = version.rpartition("+g")
+            commit = commit_file.read_text().strip()
+            if not marker or identity != commit[:12] + (
+                ".dirty" if identity.endswith(".dirty") else ""
+            ):
+                raise ValueError(
+                    "source commit provenance disagrees with SOURCE-VERSION"
+                )
+            info = dict(
+                source_version=release,
+                source_commit=commit,
+                dirty=identity.endswith(".dirty"),
+            )
+            validate_info(info, upstream, rebases, rewrites)
+        else:
+            # Git archives carry the exact revision but not its first-parent history.
+            commit = archive_id
+            if COMMIT.fullmatch(commit) is None:
+                raise ValueError(
+                    "source provenance is missing, use a Git checkout or a source archive"
+                )
+            return dict(
+                source_version=f"{upstream}-fork{rebases}.{rewrites}.archive",
+                source_commit=commit,
+                dirty=False,
+            )
+        if COMMIT.fullmatch(archive_id) and archive_id != info["source_commit"]:
+            raise ValueError("the exported commit disagrees with ARCHIVE-COMMIT")
+        return info
+    commit = git(root, "rev-parse", "--verify", "HEAD")
+    anchor = (root / "FORK-BASE").read_text().strip()
+    if COMMIT.fullmatch(anchor) is None:
+        raise ValueError("FORK-BASE must contain the full upstream boundary commit ID")
+    # Shallow clones can run the demo, but must never invent a release number.
+    if git(root, "rev-parse", "--is-shallow-repository") == "true":
+        if anchor not in git(root, "rev-list", "--first-parent", commit).splitlines():
+            return dict(
+                source_version=f"{upstream}-fork{rebases}.{rewrites}.shallow",
+                source_commit=commit,
+                dirty=bool(git(root, "status", "--porcelain=v1")),
+            )
+    git(root, "merge-base", "--is-ancestor", anchor, commit)
+    count = int(
+        git(root, "rev-list", "--first-parent", "--count", f"{anchor}..{commit}")
+    )
+    version = compose(upstream, rebases, rewrites, count)
+    if git(root, "rev-parse", f"{commit}~{count}") != anchor:
+        raise ValueError(
+            "FORK-BASE must be on the first-parent history, not only a merged ancestor"
+        )
+    info = dict(
+        source_version=version,
+        source_commit=commit,
+        dirty=bool(git(root, "status", "--porcelain=v1", "--untracked-files=normal")),
+    )
+    if (
+        git(root, "rev-parse", "HEAD") != commit
+        or base_version(root)[0] != original
+        or (root / "FORK-BASE").read_text().strip() != anchor
+    ):
+        raise ValueError("source identity changed while determining the version, retry")
+    return info
+
+
+@contextmanager
+def counter_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            if path.stat().st_size == 0:
+                lock.write(b"\0")
+                lock.flush()
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+
+def atomic_write(path: Path, text: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=path.parent, delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            if path.exists() and hasattr(os, "fchmod"):
+                os.fchmod(stream.fileno(), path.stat().st_mode & 0o777)
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def reserve(root: Path, output: Path) -> dict:
+    root, output = root.resolve(), output.resolve()
+    info = source(root)
+    # Separate builds of a checkout share the counter. Exports may be read-only.
+    default_dir = root / "build" if (root / ".git").exists() else output
+    counter = Path(
+        os.environ.get("BUILD_COUNTER_FILE", default_dir / "build-number")
+    ).resolve()
+    if output == root or counter.parent == root:
+        raise ValueError("build metadata must be written into a build directory")
+    state_file = counter.with_name(counter.name + ".versions.json")
+    with counter_lock(counter.with_name(counter.name + ".lock")):
+        previous = counter.read_text().strip() if counter.exists() else "0"
+        if NUMBER.fullmatch(previous) is None or int(previous) >= LIMIT:
+            raise ValueError("invalid or exhausted build counter")
+        if state_file.exists():
+            state = json.loads(state_file.read_text())
+            if (
+                type(state) is not dict
+                or state.get("schema_version") != 3
+                or type(state.get("counters")) is not dict
+            ):
+                raise ValueError("invalid revision-scoped build counter state")
+        else:
+            state = dict(schema_version=3, counters={})
+        counters = state["counters"]
+        for key, value in counters.items():
+            if (
+                COMMIT.fullmatch(key) is None
+                or type(value) is not int
+                or not 0 <= value <= LIMIT
+            ):
+                raise ValueError("invalid revision-scoped build counter entry")
+        key = info["source_commit"]
+        number = counters.get(key, 0)
+        if number >= LIMIT:
+            raise ValueError("build counter exhausted for this revision")
+        counters[key] = number + 1
+        # The mapping is authoritative. The text file shows the latest counter.
+        atomic_write(state_file, json.dumps(state, sort_keys=True, indent=2) + "\n")
+        atomic_write(counter, f"{number + 1}\n")
+    if source(root) != info:
+        raise ValueError("source identity changed while reserving a build, retry")
+    stamp = {
+        **info,
+        "build_number": number,
+        "build_version": f"{info['source_version']}-{number}",
+    }
+    if RELEASE.fullmatch(info["source_version"]):
+        stamp["public_version"] = public_version(info)
+    for name, value in (
+        ("SOURCE-VERSION", provenance(info)),
+        ("SOURCE-COMMIT", info["source_commit"]),
+        ("BUILD-ID", str(number)),
+        ("BUILD-VERSION", stamp["build_version"]),
+    ):
+        atomic_write(output / name, value + "\n")
+    atomic_write(output / "SOURCE-VERSION.json", json.dumps(info, indent=2) + "\n")
+    atomic_write(output / "BUILD-VERSION.json", json.dumps(stamp, indent=2) + "\n")
+    return stamp
+
+
+def build_identity(root: Path, output: Path, upstream: str):
+    if base_version(root)[1] != upstream:
+        raise ValueError("FORK-VERSION disagrees with the Meson VTE version")
+    stamp = reserve(root, output.parent)
+    label = stamp.get("public_version", "development")
+    revision = stamp["source_commit"] + (".dirty" if stamp["dirty"] else "")
+    identity = f"SilkVTE {label} ({stamp['build_version']}, {revision})"
+    atomic_write(
+        output,
+        '#include "src/silkvte-version.h"\n'
+        'const char *silkvte_get_build_identity(void) {\n'
+        f'    return {json.dumps(identity)};\n'
+        '}\n',
+    )
+    print(identity)
+
+
+def record_change(root: Path, kind: str, new_base=None, new_upstream=None) -> str:
+    root = root.resolve()
+    if not (root / ".git").exists():
+        raise ValueError(
+            "record fork history changes in the maintained Git repository, not an export"
+        )
+    lock = Path(git(root, "rev-parse", "--git-path", "fork-history-version.lock"))
+    if not lock.is_absolute():
+        lock = root / lock
+    with counter_lock(lock):
+        old_version, upstream, rebases, rewrites = base_version(root)
+        old_base = (root / "FORK-BASE").read_text().strip()
+        if COMMIT.fullmatch(old_base) is None:
+            raise ValueError(
+                "FORK-BASE must contain the full upstream boundary commit ID"
+            )
+        anchor = old_base
+        if kind == "rebase":
+            if new_base is None or new_upstream is None:
+                raise ValueError("rebase requires --base COMMIT and --upstream VERSION")
+            anchor = git(
+                root,
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                new_base + "^{commit}",
+            )
+            if anchor == old_base and new_upstream == upstream:
+                raise ValueError(
+                    "this upstream version and boundary are already recorded"
+                )
+            git(root, "merge-base", "--is-ancestor", anchor, "HEAD")
+            count = int(
+                git(root, "rev-list", "--first-parent", "--count", f"{anchor}..HEAD")
+            )
+            if git(root, "rev-parse", f"HEAD~{count}") != anchor:
+                raise ValueError("the new boundary must be on the first-parent history")
+            result = compose(new_upstream, rebases + 1, rewrites, 0)
+        elif kind == "history-rewrite" and new_base is None and new_upstream is None:
+            result = compose(upstream, rebases, rewrites + 1, 0)
+        else:
+            raise ValueError(
+                "use rebase to change the upstream boundary, or history for a rewrite"
+            )
+        history_path = root / "FORK-HISTORY.json"
+        history = (
+            json.loads(history_path.read_text())
+            if history_path.exists()
+            else {
+                "schema_version": 2,
+                "initial_rebases": rebases,
+                "initial_history_rewrites": rewrites,
+                "events": [],
+            }
+        )
+        if not isinstance(history, dict) or not isinstance(
+            history.get("events", []), list
+        ):
+            raise ValueError("invalid fork history ledger, refusing to replace it")
+        history["schema_version"] = 2
+        history.setdefault("events", []).append(
+            {
+                "kind": kind,
+                "recorded_at": datetime.now(timezone.utc).isoformat(),
+                "old_version": old_version,
+                "new_version": result,
+                "old_base": old_base,
+                "new_base": anchor,
+                "head": git(root, "rev-parse", "HEAD"),
+            }
+        )
+        if anchor != old_base:
+            atomic_write(root / "FORK-BASE", anchor + "\n")
+        atomic_write(root / "FORK-VERSION", result + "\n")
+        atomic_write(history_path, json.dumps(history, indent=2) + "\n")
+    return result
+
+
+def bump_history(root: Path, new_base=None) -> str:
+    return record_change(root, "history-rewrite", new_base=new_base)
+
+
+def bump_rebase(root: Path, new_base: str, upstream: str) -> str:
+    return record_change(root, "rebase", new_base=new_base, new_upstream=upstream)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "operation", choices=("source", "reserve", "identity", "history", "rebase")
+    )
+    parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--format",
+        choices=("json", "provenance", "commit", "build", "public", "tag"),
+        default="json",
+    )
+    parser.add_argument("--base")
+    parser.add_argument("--upstream")
+    args = parser.parse_args()
+    if args.operation == "identity":
+        if not args.output or not args.upstream:
+            parser.error("identity requires --output and --upstream")
+        build_identity(args.root, args.output, args.upstream)
+        return 0
+    if args.operation == "rebase":
+        print(bump_rebase(args.root, args.base, args.upstream))
+        return 0
+    if args.base is not None or args.upstream is not None:
+        parser.error("--base and --upstream belong to the rebase operation")
+    if args.format == "build" and args.operation != "reserve":
+        parser.error("build format requires reserve")
+    if args.operation == "source":
+        result = source(args.root)
+        if RELEASE.fullmatch(result["source_version"]):
+            result["public_version"] = public_version(result)
+    elif args.operation == "history":
+        print(bump_history(args.root))
+        return 0
+    elif args.output is None:
+        parser.error("reserve requires --output")
+    else:
+        result = reserve(args.root, args.output)
+    if args.format in ("public", "tag"):
+        print(("v" if args.format == "tag" else "") + public_version(result))
+    elif args.format == "provenance":
+        print(provenance(result))
+    elif args.format == "commit":
+        print(result["source_commit"])
+    elif args.format == "build":
+        print(result["build_version"])
+    else:
+        print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        subprocess.CalledProcessError,
+    ) as error:
+        sys.exit(f"Fork versioning failed: {error}")

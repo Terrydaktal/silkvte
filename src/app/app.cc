@@ -32,6 +32,7 @@
 #include <gtk/gtk.h>
 #include <cairo/cairo-gobject.h>
 #include <vte/vte.h>
+#include "../silkvte-version.h"
 
 #ifdef GDK_WINDOWING_X11
 #if VTE_GTK == 3
@@ -4912,6 +4913,7 @@ main(int argc,
 
        if (options.version) {
                vverbose_println(VL0, "VTE Application {} {}", VERSION, vte_get_features());
+               vverbose_println(VL0, "{}", silkvte_get_build_identity());
                return EXIT_SUCCESS;
        }
 
