@@ -846,6 +846,121 @@ check_full_screen(gconstpointer data)
 /* The Xfce extension is exported outside the public VTE headers. */
 void vte_terminal_set_xfce_smooth_scroll_output(VteTerminal*, gboolean, guint, guint, guint);
 
+void vte_terminal_set_xfce_smooth_scroll_wheel(VteTerminal*, gboolean, double, guint, guint);
+
+static void
+drag_event(VteTerminal* terminal, GdkEventType type, int x, int y, guint state, gboolean down)
+{
+        GtkWidget* widget = GTK_WIDGET(terminal);
+        GdkSeat* seat = gdk_display_get_default_seat(gtk_widget_get_display(widget));
+        g_autoptr(GdkEvent) event = gdk_event_new(type);
+        g_autoptr(GList) children = gdk_window_get_children(gtk_widget_get_window(widget));
+        for (GList* child = children; child; child = child->next) {
+                gpointer owner;
+                gdk_window_get_user_data(child->data, &owner);
+                if (owner == widget && gdk_window_is_input_only(child->data)) {
+                        event->any.window = g_object_ref(child->data);
+                        break;
+                }
+        }
+        g_assert_nonnull(event->any.window);
+        gdk_event_set_device(event, gdk_seat_get_pointer(seat));
+        if (type == GDK_SCROLL) {
+                event->scroll.x = x;
+                event->scroll.y = y;
+                event->scroll.direction = down ? GDK_SCROLL_DOWN : GDK_SCROLL_UP;
+                event->scroll.state = state;
+        } else if (type == GDK_MOTION_NOTIFY) {
+                event->motion.x = x;
+                event->motion.y = y;
+                event->motion.state = state;
+        } else {
+                event->button.x = x;
+                event->button.y = y;
+                event->button.button = 1;
+                event->button.state = state;
+        }
+        gtk_widget_event(widget, event);
+}
+
+/* A red marker travels with the grid. In a different column, the green
+ * selection edge must always be on the text row under the stationary mouse. */
+static void
+check_drag(gconstpointer data)
+{
+        int const mode = GPOINTER_TO_INT(data);
+        gboolean const down = mode < 0, box = ABS(mode) == 2;
+        VteTerminal* terminal = VTE_TERMINAL(vte_terminal_new());
+        vte_terminal_set_xfce_smooth_scroll_wheel(terminal, TRUE, 6., 180, 80);
+        GdkRGBA green = {0, 1, 0, 1}, black = {0, 0, 0, 1};
+        vte_terminal_set_color_foreground(terminal, &green);
+        vte_terminal_set_color_background(terminal, &black);
+        GtkWidget* window = make_window(terminal);
+        int const scale = gtk_widget_get_scale_factor(window);
+        int const h = vte_terminal_get_char_height(terminal);
+        int const w = vte_terminal_get_char_width(terminal);
+        int const height = scale * h;
+        int const marker = down ? 28 : 3, anchor = down ? 10 : 21, row = down ? 20 : 11;
+        int const shift = down ? -6 : 6;
+        GtkBorder pad;
+        gtk_style_context_get_padding(gtk_widget_get_style_context(GTK_WIDGET(terminal)), GTK_STATE_FLAG_NORMAL, &pad);
+        int const x = pad.left + 14 * w + 1, y = pad.top + row * h + h / 2;
+        int const sample = pad.left + (down || box ? 9 : 18) * w;
+        guint const mods = (box ? GDK_CONTROL_MASK : 0);
+        g_autoptr(GString) output = g_string_new(NULL);
+        for (int line = -12; line < 32; ++line)
+                g_string_append_printf(output, "%s%s%02d                        end",
+                                       line == -12 ? "" : "\r\n", line == marker ? RED : "    ", line + 12);
+        vte_terminal_feed(terminal, output->str, output->len);
+        gint64 const deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+        int const start = (pad.top + marker * h) * scale;
+        gboolean dragging = FALSE, sent = FALSE, fractional = FALSE, done = FALSE;
+        while (!done && g_get_monotonic_time() < deadline) {
+                if (!g_main_context_iteration(NULL, FALSE)) {
+                        g_usleep(1000);
+                        continue;
+                }
+                g_autoptr(GdkPixbuf) grid = pixel_strip(window, pad.left + 2 * w);
+                int const pos = marker_y(grid, 0);
+                if (!dragging) {
+                        if (pos != start)
+                                continue;
+                        drag_event(terminal, GDK_BUTTON_PRESS, pad.left + 7 * w + 1,
+                                   pad.top + anchor * h + h / 2, mods, down);
+                        drag_event(terminal, GDK_MOTION_NOTIFY, x, y, mods | GDK_BUTTON1_MASK, down);
+                        g_assert_true(vte_terminal_get_has_selection(terminal));
+                        dragging = TRUE;
+                        continue;
+                }
+                g_autoptr(GdkPixbuf) strip = pixel_strip(window, sample);
+                int const stride = gdk_pixbuf_get_rowstride(strip);
+                const guchar* pixels = gdk_pixbuf_read_pixels(strip);
+                int const pointer = y * scale;
+                if (!sent && pixels[pointer * stride + 1] != 255)
+                        continue;
+                if (!sent) {
+                        drag_event(terminal, GDK_SCROLL, x, y, GDK_BUTTON1_MASK, down);
+                        sent = TRUE;
+                        continue;
+                }
+                g_assert_cmpint(pos, >=, 0);
+                int const delta = pos - start;
+                int const within = ((h / 2) * scale - delta + 8 * height) % height;
+                int const edge = pointer - within + (down ? height - 1 : 0);
+                g_assert_cmpint(pixels[edge * stride + 1], ==, 255);
+                g_assert_cmpint(pixels[(edge + (down ? 1 : -1)) * stride + 1], ==, 0);
+                int const fixed = pos + (anchor - marker) * height + (down ? 0 : (box ? height : 0) - 1);
+                g_assert_cmpint(pixels[fixed * stride + 1], ==, 255);
+                g_assert_cmpint(pixels[(fixed + (down ? -1 : 1)) * stride + 1], ==, 0);
+                fractional |= delta % height != 0;
+                done = delta == shift * height;
+        }
+        g_assert_true(done);
+        g_assert_true(fractional);
+        drag_event(terminal, GDK_BUTTON_RELEASE, x, y, GDK_BUTTON1_MASK, down);
+        gtk_widget_destroy(window);
+}
+
 enum SyncCase { PLAIN, TIMED_OUT, RESET, SCREEN_SWITCH };
 
 static void
@@ -916,6 +1031,7 @@ main(int argc, char** argv)
         g_test_init(&argc, &argv, NULL);
         if (!gtk_init_check(&argc, &argv))
                 return 77;
+        g_test_add_data_func("/live-scroll/drag/history", GINT_TO_POINTER(0), check_drag);
         g_test_add_data_func("/live-scroll/inline-commit", GINT_TO_POINTER(TRUE), check_insert);
         g_test_add_data_func("/live-scroll/split-commit", GINT_TO_POINTER(2), check_insert);
         g_test_add_data_func("/live-scroll/insert/paragraph", GINT_TO_POINTER(3), check_insert);

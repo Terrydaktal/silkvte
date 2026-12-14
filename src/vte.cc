@@ -1980,6 +1980,11 @@ Terminal::queue_adjustment_value_changed(double v, bool from_mouse_animation)
                          dy);
 
         m_ringview.invalidate();
+        /* The grid moves under a stationary pointer too. Outside the
+         * widget the autoscroll timer owns the selection endpoint. */
+        if (m_selecting && (m_mouse_handled_buttons & 1) &&
+            m_mouse_last_position.y >= 0 && m_mouse_last_position.y < m_view_usable_extents.height())
+                modify_selection(m_mouse_last_position);
         invalidate_all();
         match_contents_clear();
         emit_text_scrolled(dy);
@@ -12118,6 +12123,7 @@ Terminal::smooth_history_scroll(vte::platform::ScrollEvent const& event, double 
         }
 
         if (!mouse_scroll_animation_active()) {
+                m_mouse_scroll_interrupted = false;
                 m_mouse_scroll_tick_id = gtk_widget_add_tick_callback(
                         m_widget,
                         +[](GtkWidget*, GdkFrameClock* frame_clock, gpointer data) -> gboolean {
@@ -12228,9 +12234,10 @@ Terminal::widget_mouse_scroll(vte::platform::ScrollEvent const& event)
          * has disabled VTE's fallback history handling. */
         auto const wheel = event.kind() == vte::platform::ScrollEvent::Kind::eWHEEL &&
                 !_vte_double_equal(event.dy(), 0.);
+        auto const dragging = m_selecting && m_mouse_pressed_buttons == 1 && (m_mouse_handled_buttons & 1);
         auto const animate = m_mouse_scroll_animation_enabled && widget_mapped() &&
-                m_screen == &m_normal_screen && !m_mouse_pressed_buttons &&
-                !(event.modifiers() & GDK_BUTTON1_MASK) && !m_selecting;
+                m_screen == &m_normal_screen &&
+                (dragging || (!m_mouse_pressed_buttons && !(event.modifiers() & GDK_BUTTON1_MASK) && !m_selecting));
         if (animate && (m_fallback_scrolling || wheel)) {
                 smooth_history_scroll(event, v);
         } else if (m_fallback_scrolling) {
