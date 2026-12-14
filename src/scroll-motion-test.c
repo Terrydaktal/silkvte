@@ -102,6 +102,26 @@ decode(char const* frame)
         return g_string_free(out, FALSE);
 }
 
+/* A viewer repaint can replace the entire pane, with alternating sparse
+ * results, wrapped metadata and a stationary two-line status region. */
+static char*
+viewer_frame(int shift, gboolean stripe)
+{
+        GString* out = g_string_new("\033[?2026h\033[H");
+        for (int r = 0; r < 42; ++r) {
+                int n = r + shift;
+                g_string_append_printf(out, "\033[%d;1H\033[2K", r + 1);
+                if (n % 5)
+                        g_string_append_printf(out, "%s%03d \033[0m%.*s",
+                                n % 2 ? "\033[48;2;17;42;27m" : "\033[48;2;35;28;44m",
+                                n, 8 + n % 32, "Viewer output with long wrapped metadata");
+                if (stripe)
+                        g_string_append_printf(out, "\033[60G\033[48;2;255;%d;0m    \033[0m", n);
+        }
+        g_string_append(out, "\033[43;1HWorking\033[44;1H> prompt\033[44;3H\033[?2026l");
+        return g_string_free(out, FALSE);
+}
+
 static void
 replay(gconstpointer data)
 {
@@ -118,7 +138,7 @@ replay(gconstpointer data)
         int distance = spec->rows * h;
         g_autofree char* first = NULL;
         g_autofree char* second = NULL;
-        {
+        if (spec->file) {
                 g_autofree char* path = g_build_filename(g_getenv("SCROLL_FIXTURES"), spec->file, NULL);
                 g_autofree char* contents = NULL;
                 g_assert_true(g_file_get_contents(path, &contents, NULL, NULL));
@@ -126,6 +146,9 @@ replay(gconstpointer data)
                 g_assert_cmpint(g_strv_length(frames), ==, 2);
                 first = decode(frames[0]);
                 second = decode(frames[1]);
+        } else {
+                first = viewer_frame(0, FALSE);
+                second = viewer_frame(spec->rows, FALSE);
         }
         vte_terminal_feed(term, first, -1);
         pump(100000);
@@ -169,6 +192,311 @@ replay(gconstpointer data)
         gtk_widget_destroy(window);
 }
 
+/* Unlike one large redraw, sustained one-row updates must not build an
+ * unbounded backlog. Compare against the original page during every update. */
+static void
+continuous(gconstpointer data)
+{
+        int lag = GPOINTER_TO_INT(data);
+        VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
+        GtkWidget* widget = GTK_WIDGET(term);
+        vte_terminal_set_xfce_smooth_scroll_output(term, TRUE, 50, 70, lag);
+        GtkWidget* window = show(term);
+        GtkBorder pad;
+        gtk_style_context_get_padding(gtk_widget_get_style_context(widget), GTK_STATE_FLAG_NORMAL, &pad);
+        int scale = gtk_widget_get_scale_factor(widget);
+        int h = scale * vte_terminal_get_char_height(term);
+        int y = scale * pad.top + 15 * h;
+        g_autofree char* start = viewer_frame(0, FALSE);
+        vte_terminal_feed(term, start, -1);
+        pump(90000);
+        presentation = g_get_monotonic_time();
+        cairo_surface_t* before = snapshot(widget);
+        int last = 0;
+        for (int i = 1; i <= 13; ++i) {
+                presentation += 8333;
+                g_autofree char* frame = viewer_frame(i, FALSE);
+                vte_terminal_feed(term, frame, -1);
+                pump(42000);
+                cairo_surface_t* image = snapshot(widget);
+                last = displacement(before, image, y, 26 * h, last, i * h);
+                g_assert_cmpint(last, >=, MAX(0, i - lag) * h);
+                g_assert_cmpint(last, <, i * h);
+                cairo_surface_destroy(image);
+        }
+        presentation += 2000000;
+        cairo_surface_t* final = snapshot(widget);
+        g_assert_cmpint(displacement(before, final, y, 26 * h, last, 13 * h), ==, 13 * h);
+        cairo_surface_destroy(final);
+        cairo_surface_destroy(before);
+        presentation = 0;
+        gtk_widget_destroy(window);
+}
+
+static GtkWidget*
+history(VteTerminal* term)
+{
+        vte_terminal_set_scrollback_lines(term, 1000);
+        vte_terminal_set_enable_fallback_scrolling(term, TRUE);
+        vte_terminal_set_scroll_unit_is_pixels(term, FALSE);
+        GtkWidget* window = show(term);
+        g_autoptr(GString) lines = g_string_new("");
+        for (int i = 0; i < 500; ++i)
+                g_string_append_printf(lines, "line %04d  repeated output for movement checks\r\n", i);
+        vte_terminal_feed(term, lines->str, lines->len);
+        pump(150000);
+        g_assert_cmpfloat(gtk_adjustment_get_value(gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(term))), >, 400.);
+        return window;
+}
+
+static void
+scroll(VteTerminal* term, GdkScrollDirection direction, double delta, gboolean stop)
+{
+        GtkWidget* widget = GTK_WIDGET(term);
+        GdkSeat* seat = gdk_display_get_default_seat(gtk_widget_get_display(widget));
+        g_autoptr(GdkEvent) event = gdk_event_new(GDK_SCROLL);
+        event->scroll.window = g_object_ref(gtk_widget_get_window(widget));
+        event->scroll.x = event->scroll.y = 10;
+        event->scroll.direction = direction;
+        event->scroll.delta_y = delta;
+        event->scroll.is_stop = stop;
+        gdk_event_set_device(event, gdk_seat_get_pointer(seat));
+        /* A smooth axis with no mouse source follows GTK's precision path. */
+        if (direction == GDK_SCROLL_SMOOTH)
+                gdk_event_set_source_device(event, gdk_seat_get_keyboard(seat));
+        g_assert_true(gtk_widget_event(widget, event));
+}
+
+static void
+gesture(gconstpointer data)
+{
+        int settle = GPOINTER_TO_INT(data);
+        VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
+        vte_terminal_set_xfce_smooth_scroll_wheel(term, TRUE, 10., 155, settle);
+        GtkWidget* window = history(term);
+        GtkAdjustment* adj = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(term));
+        double start = gtk_adjustment_get_value(adj);
+        /* 44 lines gives five rows per unit. Apply increasing deltas and
+         * then reverse, leaving the view part way through a row. */
+        double deltas[] = {-.05, -.1, -.25, .12};
+        double expected = start;
+        for (guint i = 0; i < G_N_ELEMENTS(deltas); i++) {
+                scroll(term, GDK_SCROLL_SMOOTH, deltas[i], FALSE);
+                expected += 5 * deltas[i];
+                pump(42000);
+                g_assert_cmpfloat_with_epsilon(gtk_adjustment_get_value(adj), expected, .001);
+        }
+        gboolean explicit_stop = settle != 200;
+        if (explicit_stop)
+                scroll(term, GDK_SCROLL_SMOOTH, 0., TRUE);
+        gint64 start_time = g_get_monotonic_time();
+        double target = start - 1.;
+        while (gtk_adjustment_get_value(adj) < target && g_get_monotonic_time() - start_time < 700000) {
+                double prior = gtk_adjustment_get_value(adj);
+                pump(3000);
+                g_assert_cmpfloat(gtk_adjustment_get_value(adj), >=, prior);
+        }
+        gint64 elapsed = (g_get_monotonic_time() - start_time) / 1000;
+        g_assert_cmpfloat_with_epsilon(gtk_adjustment_get_value(adj), target, 1e-7);
+        g_assert_cmpint(elapsed, >=, settle - 16 + (explicit_stop ? 0 : 35));
+        g_assert_cmpint(elapsed, <=, settle + (explicit_stop ? 100 : 180));
+        gtk_widget_destroy(window);
+}
+
+typedef struct {
+        double lines;
+        int count, duration;
+} Wheel;
+
+static void
+wheel(gconstpointer data)
+{
+        const Wheel* spec = data;
+        VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
+        vte_terminal_set_xfce_smooth_scroll_wheel(term, TRUE, spec->lines, spec->duration, 200);
+        GtkWidget* window = history(term);
+        GtkAdjustment* adj = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(term));
+        double start = gtk_adjustment_get_value(adj);
+        for (int direction = -1; direction <= 1; direction += 2) {
+                double previous = gtk_adjustment_get_value(adj);
+                double target = direction < 0 ? start - spec->lines * spec->count : start;
+                for (int i = 0; i < spec->count; i++)
+                        scroll(term, direction < 0 ? GDK_SCROLL_UP : GDK_SCROLL_DOWN, 0, FALSE);
+                gint64 begin = g_get_monotonic_time();
+                gboolean fractional = FALSE;
+                while (fabs(previous - target) > 1e-7 && g_get_monotonic_time() - begin < 1000000) {
+                        pump(2000);
+                        double value = gtk_adjustment_get_value(adj);
+                        g_assert_cmpfloat(direction * (value - previous), >=, 0.);
+                        g_assert_cmpfloat(direction * (target - value), >=, 0.);
+                        fractional |= fabs(round(value) - value) > 1e-7;
+                        previous = value;
+                }
+                g_assert_true(fractional);
+                g_assert_cmpfloat_with_epsilon(previous, target, 1e-7);
+                gint64 elapsed = (g_get_monotonic_time() - begin) / 1000;
+                g_assert_cmpint(elapsed, >=, spec->duration - 20);
+                g_assert_cmpint(elapsed, <=, spec->duration + 120);
+        }
+        gtk_widget_destroy(window);
+}
+
+typedef struct {
+        GtkAdjustment* adj;
+        gint64 request, first, last;
+        unsigned samples, dropped;
+        double position, speed, peak, surge;
+        gint64 intervals[256];
+} Motion;
+
+static void
+measure(GdkFrameClock* clock, Motion* stats)
+{
+        gint64 now = gdk_frame_clock_get_frame_time(clock);
+        double pos = gtk_adjustment_get_value(stats->adj);
+        if (fabs(pos - stats->position) < 1e-7)
+                return;
+        g_assert_cmpfloat(pos, <, stats->position);
+        if (!stats->first)
+                stats->first = g_get_monotonic_time();
+        if (stats->last) {
+                gint64 dt = now - stats->last;
+                g_assert_cmpint(dt, >, 0);
+                g_assert_cmpuint(stats->samples, <, G_N_ELEMENTS(stats->intervals));
+                stats->intervals[stats->samples++] = dt;
+                double speed = (stats->position - pos) * G_USEC_PER_SEC / dt;
+                stats->peak = MAX(stats->peak, speed);
+                stats->surge = MAX(stats->surge, fabs(stats->speed - speed));
+                stats->speed = speed;
+                stats->dropped += dt > 25000;
+        }
+        stats->position = pos;
+        stats->last = now;
+}
+
+static int
+compare_interval(const void* a, const void* b)
+{
+        gint64 x = *(const gint64*)a, y = *(const gint64*)b;
+        return (x > y) - (x < y);
+}
+
+static void
+steady_wheel(void)
+{
+        VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
+        vte_terminal_set_xfce_smooth_scroll_wheel(term, TRUE, 10., 155, 200);
+        GtkWidget* window = history(term);
+        GdkFrameClock* frame_clock = gtk_widget_get_frame_clock(window);
+        Motion m = {.adj = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(term))};
+        double start = m.position = gtk_adjustment_get_value(m.adj);
+        gulong handler = g_signal_connect(frame_clock, "after-paint", G_CALLBACK(measure), &m);
+        clock_t cpu = clock();
+        m.request = g_get_monotonic_time();
+        for (int i = 0; i < 20; i++) {
+                scroll(term, GDK_SCROLL_UP, 0, FALSE);
+                pump(50000);
+        }
+        pump(250000);
+        double cpu_ms = (clock() - cpu) * 1000. / CLOCKS_PER_SEC;
+        g_signal_handler_disconnect(frame_clock, handler);
+        g_assert_cmpfloat_with_epsilon(m.position, start - 200., 1e-7);
+        g_assert_cmpuint(m.samples, >=, 45);
+        qsort(m.intervals, m.samples, sizeof(gint64), compare_interval);
+        gint64 p95 = m.intervals[m.samples * 95 / 100];
+        gint64 response = m.first - m.request;
+        g_test_message("latency %.1f ms, CPU %.1f ms, p95 %.1f ms, long frames %u/%u, "
+                       "peak %.1f rows/s, max change %.1f rows/s", response / 1000., cpu_ms,
+                       p95 / 1000., m.dropped, m.samples, m.peak, m.surge);
+        /* Xvfb's nominal 60 Hz clock. Allow occasional scheduling delays,
+         * but fail on regular missed ticks, whole notches or large surges. */
+        g_assert_cmpint(response, <, 85000);
+        g_assert_cmpfloat(cpu_ms, <, 500.);
+        g_assert_cmpint(p95, <, 35000);
+        g_assert_cmpuint(m.dropped * 10, <=, m.samples);
+        g_assert_cmpfloat(m.peak, <, 390.);
+        g_assert_cmpfloat(m.surge, <, 190.);
+        gtk_widget_destroy(window);
+}
+
+/* Follow a coded stripe even after the original viewport is long gone.
+ * Every scanline, including the join to the outgoing strip, must be part
+ * of the same grid. The fixed status and prompt follow the stripe. */
+static int
+viewer_position(GtkWidget* widget, int h, int x, int top)
+{
+        cairo_surface_t* image = snapshot(widget);
+        int position = -1, initial = -1;
+        for (int y = 0; y < 42 * h; ++y) {
+                guint32 rgb = ((const guint32*)scanline(image, top + y))[x];
+                g_assert_cmphex(rgb & 0xff00ff, ==, 0xff0000);
+                int row = (rgb >> 8) & 255;
+                if (!y)
+                        initial = row;
+                if (position == -1 && row != initial)
+                        position = row * h - y;
+                if (position >= 0)
+                        g_assert_cmpint(row, ==, (position + y) / h);
+        }
+        cairo_surface_destroy(image);
+        g_assert_cmpint(position, >, 0);
+        return position;
+}
+
+static void
+viewer_scroll(gconstpointer data)
+{
+        int direction = GPOINTER_TO_INT(data);
+        VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
+        GtkWidget* widget = GTK_WIDGET(term);
+        vte_terminal_set_xfce_smooth_scroll_output(term, TRUE, 50, 70, 20);
+        vte_terminal_set_xfce_smooth_scroll_wheel(term, TRUE, 10., 155, 200);
+        GtkWidget* window = show(term);
+        int scale = gtk_widget_get_scale_factor(widget);
+        int h = scale * vte_terminal_get_char_height(term);
+        GtkBorder pad;
+        gtk_style_context_get_padding(gtk_widget_get_style_context(widget), GTK_STATE_FLAG_NORMAL, &pad);
+        int x = scale * (pad.left + 60 * vte_terminal_get_char_width(term));
+        vte_terminal_feed(term, "\033[?1049h\033[?25l\033[?1002h\033[?1006h", -1);
+        int first = direction > 0 ? 10 : 190;
+        int previous = first * h, speed = 0, peak = 0, surge = 0;
+        gint64 start = g_get_monotonic_time();
+        gint64 draw_times[168];
+        /* 18 ten-row notches at 30/s on a simulated 180 Hz clock. */
+        for (int tick = -6; tick < 162; ++tick) {
+                presentation = start + tick * G_USEC_PER_SEC / 180;
+                if (tick % 6 == 0 && tick < 108) {
+                        if (tick >= 0) {
+                                scroll(term, direction > 0 ? GDK_SCROLL_DOWN : GDK_SCROLL_UP, 0., FALSE);
+                                first += direction * 10;
+                        }
+                        g_autofree char* text = viewer_frame(first, TRUE);
+                        vte_terminal_feed(term, text, -1);
+                        pump(45000);
+                }
+                gint64 draw_start = g_get_monotonic_time();
+                int current = viewer_position(widget, h, x, pad.top * scale);
+                draw_times[tick + 6] = g_get_monotonic_time() - draw_start;
+                int travel = direction * (current - previous);
+                g_assert_cmpint(travel, >=, 0);
+                g_assert_cmpint(direction * (first * h - current), >=, 0);
+                peak = MAX(peak, travel);
+                surge = MAX(surge, ABS(travel - speed));
+                speed = travel;
+                previous = current;
+        }
+        g_test_message("180 Hz, peak %d px/frame, largest speed change %d px/frame", peak, surge);
+        qsort(draw_times, G_N_ELEMENTS(draw_times), sizeof(gint64), compare_interval);
+        gint64 p95 = draw_times[G_N_ELEMENTS(draw_times) * 95 / 100];
+        g_test_message("Offscreen draw and pixel scan p95 %.2f ms", p95 / 1000.);
+        g_assert_cmpint(p95, <, G_USEC_PER_SEC / 180);
+        g_assert_cmpint(previous, ==, first * h);
+        g_assert_cmpint(peak, <, 3 * h);
+        g_assert_cmpint(surge, <, h);
+        presentation = 0;
+        gtk_widget_destroy(window);
+}
+
 int
 main(int argc, char** argv)
 {
@@ -178,12 +506,30 @@ main(int argc, char** argv)
         static const Replay cases[] = {
                 {"pi.txt", 3, 33, 120, 50, 70, 20},
                 {"codex.txt", 6, 31, 180, 50, 70, 20},
+                {NULL, 8, 41, 60, 50, 70, 20},
+                {NULL, 8, 41, 120, 50, 70, 20},
+                {NULL, 8, 41, 180, 50, 70, 20},
+                {NULL, 8, 41, 180, 20, 20, 1},
+                {NULL, 8, 41, 60, 250, 400, 32},
         };
         for (guint i = 0; i < G_N_ELEMENTS(cases); ++i) {
                 const Replay* c = &cases[i];
                 g_autofree char* name = g_strdup_printf("/motion/%s/%dHz-lag%d",
-                        c->file, c->hz, c->lag);
+                        c->file ? c->file : "pi-opsec-viewer", c->hz, c->lag);
                 g_test_add_data_func(name, c, replay);
         }
+        g_test_add_data_func("/motion/stream/lag-one", GINT_TO_POINTER(1), continuous);
+        g_test_add_data_func("/motion/stream/lag-five", GINT_TO_POINTER(5), continuous);
+        g_test_add_data_func("/motion/gesture/min", GINT_TO_POINTER(20), gesture);
+        g_test_add_data_func("/motion/gesture/implicit-stop", GINT_TO_POINTER(200), gesture);
+        g_test_add_data_func("/motion/gesture/max", GINT_TO_POINTER(300), gesture);
+        static const Wheel wheels[] = {{.5, 2, 50}, {2.5, 2, 155}, {10., 1, 155}, {12., 1, 600}};
+        for (guint i = 0; i < G_N_ELEMENTS(wheels); ++i) {
+                g_autofree char* name = g_strdup_printf("/motion/wheel/%d-tenths", (int)(wheels[i].lines * 10));
+                g_test_add_data_func(name, &wheels[i], wheel);
+        }
+        g_test_add_func("/motion/wheel/steady", steady_wheel);
+        g_test_add_data_func("/motion/viewer-wheel/up", GINT_TO_POINTER(-1), viewer_scroll);
+        g_test_add_data_func("/motion/viewer-wheel/down", GINT_TO_POINTER(1), viewer_scroll);
         return g_test_run();
 }

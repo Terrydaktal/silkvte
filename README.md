@@ -235,6 +235,23 @@ backend, run
 GDK_BACKEND=x11 xvfb-run -a meson test -C build-demo --print-errorlogs
 ```
 
+On Linux the GTK3 motion tests compare the moving region of sanitized
+[Pi and Codex recordings](src/scroll-fixtures/) pixel by pixel. Synthetic
+full-pane viewer repaints cover fast wheel input, scrolling lag and changes
+in speed. Both 1× and 2× runs exercise the real widget. A test-only clock
+supplies 60, 120 and 180 Hz timestamps. Separate tests measure GTK response
+time, CPU time and frame intervals using the host clock on Xvfb. These
+measurements exclude the physical display and compositor.
+
+To see timing details or isolate a failure, run
+
+```sh
+GDK_BACKEND=x11 xvfb-run -a meson test -C build-demo -v scroll-motion-1x scroll-motion-2x
+```
+
+The [combined runner](https://github.com/Terrydaktal/xfce4-terminal/blob/main/tests/verify-scrolling.py)
+in the Xfce Terminal checkout also exercises the privately bundled library.
+
 The [Xfce integration tests](https://github.com/Terrydaktal/xfce4-terminal/blob/main/tests/test-terminal-smooth-scroll.c)
 cover wheel bursts, reversals, selection drags and streaming command
 previews. From the `xfce4-terminal/` directory built above, run
