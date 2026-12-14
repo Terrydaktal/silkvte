@@ -837,6 +837,19 @@ public:
         LiveScrollOperation m_live_scroll_pending{};
         bool m_live_scroll_pending_invalid{};
         LiveScrollAnimation m_live_scroll_animation{};
+
+        /* Only for an explicit Xfce transfer of a local drag to tmux.
+         * Coordinates are relative to the application's viewport. */
+        struct WheelDrag {
+                bool rectangle{}, released{};
+                vte::grid::coords anchor{}, end{};
+                vte::grid::span reported{};
+                enum class Layer { NORMAL, TEXT, HIGHLIGHT } layer{Layer::NORMAL};
+                vte::Freeable<cairo_surface_t> highlight{}, outgoing{};
+
+                explicit operator bool() const noexcept { return bool(highlight); }
+                vte::grid::span span(vte::grid::coords point) const noexcept;
+        } m_wheel_drag{};
 #elif VTE_GTK == 4
         vte::view::DrawingGsk m_draw{};
 #endif
@@ -1275,7 +1288,11 @@ public:
         void prepare_live_reveal(LiveScrollAnimation& next, LiveScrollOperation const& pending,
                                  int offset, bool skipped) noexcept;
         void paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_t op,
-                                     int strip_height = 0) const noexcept;
+                                     int strip_height = 0, bool highlight = false) const noexcept;
+        void begin_wheel_drag() noexcept;
+        void finish_wheel_drag(vte::view::coords pos, vte::grid::coords& release) noexcept;
+        vte::grid::coords wheel_drag_point(vte::view::coords pos, int offset) const noexcept;
+        void present_live_scroll_frame(cairo_t* cr, int offset, cairo_operator_t op) const noexcept;
         bool draw_live_scroll(cairo_t* cr) noexcept;
         void draw_cairo(cairo_t* cr) noexcept;
 #endif

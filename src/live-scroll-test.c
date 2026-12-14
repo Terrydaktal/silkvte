@@ -847,6 +847,7 @@ check_full_screen(gconstpointer data)
 void vte_terminal_set_xfce_smooth_scroll_output(VteTerminal*, gboolean, guint, guint, guint);
 
 void vte_terminal_set_xfce_smooth_scroll_wheel(VteTerminal*, gboolean, double, guint, guint);
+void vte_terminal_delegate_selection_drag(VteTerminal*);
 
 static void
 drag_event(VteTerminal* terminal, GdkEventType type, int x, int y, guint state, gboolean down)
@@ -883,13 +884,19 @@ drag_event(VteTerminal* terminal, GdkEventType type, int x, int y, guint state, 
         gtk_widget_event(widget, event);
 }
 
+static void
+record_mouse_report(VteTerminal* terminal G_GNUC_UNUSED, const char* text, guint len, GString* reports)
+{
+        g_string_append_len(reports, text, len);
+}
+
 /* A red marker travels with the grid. In a different column, the green
  * selection edge must always be on the text row under the stationary mouse. */
 static void
 check_drag(gconstpointer data)
 {
         int const mode = GPOINTER_TO_INT(data);
-        gboolean const down = mode < 0, box = ABS(mode) == 2;
+        gboolean const local = mode == 0, down = mode < 0, box = ABS(mode) == 2, release = mode == 3;
         VteTerminal* terminal = VTE_TERMINAL(vte_terminal_new());
         vte_terminal_set_xfce_smooth_scroll_wheel(terminal, TRUE, 6., 180, 80);
         GdkRGBA green = {0, 1, 0, 1}, black = {0, 0, 0, 1};
@@ -906,13 +913,14 @@ check_drag(gconstpointer data)
         gtk_style_context_get_padding(gtk_widget_get_style_context(GTK_WIDGET(terminal)), GTK_STATE_FLAG_NORMAL, &pad);
         int const x = pad.left + 14 * w + 1, y = pad.top + row * h + h / 2;
         int const sample = pad.left + (down || box ? 9 : 18) * w;
-        guint const mods = (box ? GDK_CONTROL_MASK : 0);
-        g_autoptr(GString) output = g_string_new(NULL);
+        guint const mods = (box ? GDK_CONTROL_MASK : 0) | (local ? 0 : GDK_SHIFT_MASK);
+        g_autoptr(GString) output = g_string_new(local ? "" : "\033[?1002h\033[?1006h");
         for (int line = -12; line < 32; ++line)
                 g_string_append_printf(output, "%s%s%02d                        end",
                                        line == -12 ? "" : "\r\n", line == marker ? RED : "    ", line + 12);
         vte_terminal_feed(terminal, output->str, output->len);
         gint64 const deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+        g_autoptr(GString) reports = g_string_new(NULL);
         int const start = (pad.top + marker * h) * scale;
         gboolean dragging = FALSE, sent = FALSE, fractional = FALSE, done = FALSE;
         while (!done && g_get_monotonic_time() < deadline) {
@@ -939,7 +947,25 @@ check_drag(gconstpointer data)
                 if (!sent && pixels[pointer * stride + 1] != 255)
                         continue;
                 if (!sent) {
+                        if (!local)
+                                vte_terminal_delegate_selection_drag(terminal);
                         drag_event(terminal, GDK_SCROLL, x, y, GDK_BUTTON1_MASK, down);
+                        if (release)
+                                g_signal_connect(terminal, "commit", G_CALLBACK(record_mouse_report), reports);
+                        if (!local) {
+                                /* tmux immediately paints its final selection in reverse video. */
+                                g_string_printf(output, "\033[6%c", down ? 'S' : 'T');
+                                for (int r = MIN(row, anchor + shift); r <= MAX(row, anchor + shift); ++r) {
+                                        int left = box ? 7 : 0, right = box ? 15 : 40;
+                                        if (!box && r == MIN(row, anchor + shift))
+                                                left = down ? 7 : 14;
+                                        if (!box && r == MAX(row, anchor + shift))
+                                                right = down ? 14 : 7;
+                                        g_string_append_printf(output, "\033[%d;%dH\033[7m%*s\033[0m", r + 1, left + 1, right - left, "");
+                                }
+                                g_string_append_printf(output, "\033[%d;15H", row + 1);
+                                vte_terminal_feed(terminal, output->str, output->len);
+                        }
                         sent = TRUE;
                         continue;
                 }
@@ -953,11 +979,23 @@ check_drag(gconstpointer data)
                 g_assert_cmpint(pixels[fixed * stride + 1], ==, 255);
                 g_assert_cmpint(pixels[(fixed + (down ? -1 : 1)) * stride + 1], ==, 0);
                 fractional |= delta % height != 0;
-                done = delta == shift * height;
+                if (release && fractional && delta >= height && delta < 4 * height) {
+                        /* The retained selection should end on the visible cell.
+                         * No other mouse reports should be emitted by the ticks. */
+                        int const top = pos - (marker + shift) * height;
+                        int const target = 1 + (pointer - top) / height;
+                        g_autofree char* expected = g_strdup_printf("\033[<32;15;%dM\033[<0;15;%dm", target, target);
+                        drag_event(terminal, GDK_BUTTON_RELEASE, x, y, GDK_BUTTON1_MASK, down);
+                        g_assert_cmpstr(reports->str, ==, expected);
+                        done = TRUE;
+                } else {
+                        done = !release && delta == shift * height;
+                }
         }
         g_assert_true(done);
         g_assert_true(fractional);
-        drag_event(terminal, GDK_BUTTON_RELEASE, x, y, GDK_BUTTON1_MASK, down);
+        if (!release)
+                drag_event(terminal, GDK_BUTTON_RELEASE, x, y, GDK_BUTTON1_MASK, down);
         gtk_widget_destroy(window);
 }
 
@@ -1031,7 +1069,12 @@ main(int argc, char** argv)
         g_test_init(&argc, &argv, NULL);
         if (!gtk_init_check(&argc, &argv))
                 return 77;
+        g_test_add_data_func("/live-scroll/drag/release", GINT_TO_POINTER(3), check_drag);
         g_test_add_data_func("/live-scroll/drag/history", GINT_TO_POINTER(0), check_drag);
+        g_test_add_data_func("/live-scroll/drag/tmux-up", GINT_TO_POINTER(1), check_drag);
+        g_test_add_data_func("/live-scroll/drag/tmux-down", GINT_TO_POINTER(-1), check_drag);
+        g_test_add_data_func("/live-scroll/drag/box-up", GINT_TO_POINTER(2), check_drag);
+        g_test_add_data_func("/live-scroll/drag/box-down", GINT_TO_POINTER(-2), check_drag);
         g_test_add_data_func("/live-scroll/inline-commit", GINT_TO_POINTER(TRUE), check_insert);
         g_test_add_data_func("/live-scroll/split-commit", GINT_TO_POINTER(2), check_insert);
         g_test_add_data_func("/live-scroll/insert/paragraph", GINT_TO_POINTER(3), check_insert);

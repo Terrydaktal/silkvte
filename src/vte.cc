@@ -7962,6 +7962,10 @@ Terminal::widget_mouse_motion(vte::platform::MouseEvent const& event)
                 maybe_send_mouse_drag(rowcol, event);
 
         if (pos != m_mouse_last_position) {
+#if VTE_GTK == 3
+                if (m_wheel_drag && !m_wheel_drag.released)
+                        gtk_widget_queue_draw(m_widget);
+#endif
                 m_mouse_last_position = pos;
 
                 set_pointer_autohidden(false);
@@ -7983,7 +7987,7 @@ Terminal::widget_mouse_press(vte::platform::MouseEvent const& event)
                 m_mouse_scroll_interrupted = true;
         }
 #if VTE_GTK == 3
-        if (m_live_scroll_pending.amount || m_live_scroll_animation.outgoing) {
+        if (m_live_scroll_pending.amount || m_live_scroll_animation.outgoing || m_wheel_drag) {
                 reset_live_scroll();
                 invalidate_all();
         }
@@ -8203,6 +8207,10 @@ Terminal::widget_mouse_release(vte::platform::MouseEvent const& event)
         case vte::platform::EventBase::Type::eMOUSE_RELEASE:
                 switch (event.button()) {
                 case vte::platform::MouseEvent::Button::eLEFT:
+#if VTE_GTK == 3
+                        if (m_wheel_drag)
+                                finish_wheel_drag(pos, rowcol);
+#endif
                         if (!m_selecting)
                                 m_real_widget->im_activate_osk();
                         if ((m_mouse_handled_buttons & 1) != 0)
@@ -8292,6 +8300,12 @@ Terminal::widget_focus_out()
                 m_real_widget->im_focus_out();
 		invalidate_cursor_once();
 
+#if VTE_GTK == 3
+                if (m_wheel_drag) {
+                        reset_live_scroll();
+                        invalidate_all();
+                }
+#endif
                 m_mouse_pressed_buttons = 0;
                 m_mouse_handled_buttons = 0;
 	}
@@ -10030,6 +10044,26 @@ Terminal::draw_rows(VteScreen *screen_,
 
         auto items = g_newa(vte::view::DrawingContext::TextRequest, column_count);
 
+        auto const row_colors = [&]([[maybe_unused]] auto column, guint* fg, guint* bg, guint* dc) {
+#if VTE_GTK == 3
+                auto const& drag = m_wheel_drag;
+                if (drag.layer != WheelDrag::Layer::NORMAL) [[unlikely]] {
+                        /* tmux applies reverse video to its copy-mode span.
+                         * Separate that attribute from the coloured text without
+                         * modifying ring contents or reversing unrelated cells. */
+                        auto colors = cell ? cell->attr : basic_cell.attr;
+                        auto const pt = vte::grid::coords{row - m_screen->insert_delta, column};
+                        if (drag.rectangle ? drag.reported.box_contains(pt) : drag.reported.contains(pt))
+                                colors.set_reverse(false);
+                        if (drag.layer == WheelDrag::Layer::HIGHLIGHT)
+                                colors.set_reverse(true);
+                        determine_colors(&colors, false, false, fg, bg, dc);
+                        return;
+                }
+#endif
+                determine_colors(cell, selected, fg, bg, dc);
+        };
+
         /* Paint the background.
          * Do it first for all the cells we're about to paint, before drawing the glyphs,
          * so that overflowing bits of a glyph (to the right or downwards) won't be
@@ -10104,7 +10138,7 @@ Terminal::draw_rows(VteScreen *screen_,
                         cell = row_data ? _vte_row_data_get (row_data, bidirow->vis2log(i)) : nullptr;
                         /* Find the colors for this cell. */
                         selected = cell_is_selected_vis(i, row);
-                        determine_colors(cell, selected, &fore, &back, &deco);
+                        row_colors(i, &fore, &back, &deco);
                         rtl = bidirow->vis_is_rtl(i);
 
                         while (++j < column_count) {
@@ -10114,7 +10148,7 @@ Terminal::draw_rows(VteScreen *screen_,
                                  * compare visual attributes to the first character
                                  * in this chunk. */
                                 selected = cell_is_selected_vis(j, row);
-                                determine_colors(cell, selected, &nfore, &nback, &ndeco);
+                                row_colors(j, &nfore, &nback, &ndeco);
                                 nrtl = bidirow->vis_is_rtl(j);
                                 if (nback != back || (vte::debug::check_categories(vte::debug::category::BIDI) && nrtl != rtl)) {
                                         break;
@@ -10234,7 +10268,7 @@ Terminal::draw_rows(VteScreen *screen_,
                         /* Find the colors for this cell. */
                         nattr = cell->attr.attr;
                         selected = cell_is_selected_log(lcol, row);
-                        determine_colors(cell, selected, &nfore, &nback, &ndeco);
+                        row_colors(lcol, &nfore, &nback, &ndeco);
 
                         /* See if it no longer fits the run. */
                         if (item_count > 0 &&
@@ -10369,6 +10403,11 @@ Terminal::cursor_rect()
 void
 Terminal::paint_cursor()
 {
+#if VTE_GTK == 3
+        /* The copy-mode cursor is at the destination, ahead of the pointer. */
+        if (m_wheel_drag.layer != WheelDrag::Layer::NORMAL)
+                return;
+#endif
         vte::view::DrawingContext::TextRequest item;
         vte::grid::row_t drow;
         vte::grid::column_t lcol, vcol;
@@ -10707,11 +10746,23 @@ Terminal::set_xfce_smooth_scroll_output(bool enabled,
         }
 }
 
+static auto
+make_live_surface(int width, int height, int scale) noexcept
+{
+        auto surface = vte::take_freeable(cairo_image_surface_create(
+                CAIRO_FORMAT_ARGB32, width * scale, height * scale));
+        if (cairo_surface_status(surface.get()) != CAIRO_STATUS_SUCCESS)
+                surface.reset();
+        else
+                cairo_surface_set_device_scale(surface.get(), scale, scale);
+        return surface;
+}
+
 bool
 Terminal::live_scroll_allowed() const noexcept
 {
         return (m_live_scroll_enabled || (m_mouse_scroll_animation_enabled &&
-                (m_reported_wheel.direction || m_live_scroll_animation.wheel_duration))) &&
+                (m_reported_wheel.direction || m_live_scroll_animation.wheel_duration || m_wheel_drag))) &&
                widget_mapped() && !m_selecting && !m_will_select_after_threshold &&
                !mouse_scroll_animation_active();
 }
@@ -10721,9 +10772,8 @@ Terminal::live_scroll_allowed() const noexcept
 void
 Terminal::note_reported_wheel(int direction, unsigned reports) noexcept
 {
-        /* A drag owned by the application (including a selection handed
-         * to tmux) paints its highlight into the same rows as the text.
-         * Keep local selections and other held buttons out of this path. */
+        /* Allow application-owned left drags, including selections
+         * explicitly handed to tmux. Local drags use the history grid. */
         auto const left_down = (m_mouse_pressed_buttons & 1) || (m_modifiers & GDK_BUTTON1_MASK);
         if ((!m_mouse_scroll_animation_enabled && !m_live_scroll_enabled) ||
             !widget_mapped() || m_selecting || m_will_select_after_threshold ||
@@ -11177,6 +11227,7 @@ Terminal::reset_live_scroll() noexcept
                 m_live_scroll_tick = 0;
         }
         m_live_scroll_last_offset = 0;
+        m_wheel_drag = {};
         set_repaint_deadline(0);
         m_reported_wheel.direction = 0;
         m_output_before.reset();
@@ -11310,11 +11361,131 @@ Terminal::retarget_reported_wheel(LiveScrollAnimation& next, GdkFrameClock* cloc
         next.wheel_tangent = std::clamp(next.velocity * next.wheel_duration, 0., 3. * next.distance);
 }
 
+vte::grid::span
+Terminal::WheelDrag::span(vte::grid::coords point) const noexcept
+{
+        if (rectangle)
+                return {std::min(anchor.row(), point.row()), std::min(anchor.column(), point.column()),
+                        std::max(anchor.row(), point.row()), std::max(anchor.column(), point.column()) + 1};
+        return {std::min(anchor, point), std::max(anchor, point)};
+}
+
+void
+Terminal::begin_wheel_drag() noexcept
+{
+        if (!m_selecting || !m_selection_resolved || !m_mouse_scroll_animation_enabled ||
+            !widget_mapped() || !prepare_live_scroll_frame())
+                return;
+
+        auto& drag = m_wheel_drag;
+        auto const& g = m_live_scroll_geometry;
+        drag.highlight = make_live_surface(g.width, g.height, g.scale);
+        if (!drag)
+                return;
+        auto const& selection = m_selection_resolved;
+        auto const beginning = m_selection_last < m_selection_origin;
+        drag.rectangle = m_selection_block_mode;
+        auto anchor = beginning ? selection.end() : selection.start();
+        if (drag.rectangle) {
+                auto const left = m_selection_last.halfcolumn() < m_selection_origin.halfcolumn();
+                anchor.set_column(left ? selection.end_column() - 1 : selection.start_column());
+        }
+        drag.anchor = {anchor.row() - m_screen->insert_delta, anchor.column()};
+        /* The first response can already contain a scroll. Retain the text
+         * under the local highlight before any application repaint arrives. */
+        m_live_scroll_frame_dirty = true;
+        render_live_scroll_frame();
+}
+
+vte::grid::coords
+Terminal::wheel_drag_point(vte::view::coords pos, int offset) const noexcept
+{
+        auto const& g = m_live_scroll_geometry;
+        /* Do the inverse translation in device pixels. A fast burst can
+         * put the pointer over retained rows outside the new grid. */
+        auto const y = std::clamp(pos.y, 0L, m_row_count * g.cell_height - 1);
+        auto const row = std::floor(double(y * g.scale - offset) / (g.cell_height * g.scale));
+        return {vte::grid::row_t(row), std::clamp(pos.x / g.cell_width, 0L, m_column_count - 1)};
+}
+
+void
+Terminal::finish_wheel_drag(vte::view::coords pos, vte::grid::coords& release) noexcept
+{
+        auto& drag = m_wheel_drag;
+        if (!m_input_enabled || m_mouse_tracking_mode < MouseTrackingMode::eCELL_MOTION_TRACKING) {
+                drag = {};
+                invalidate_all();
+                return;
+        }
+
+        /* tmux finalises its last motion on release. Commit the displayed
+         * cell once, without sending virtual motion on every animation tick.
+         * Mouse reports can only address cells in the application grid. */
+        auto const point = wheel_drag_point(pos, m_live_scroll_last_offset);
+        release = confine_grid_coords({point.row() + m_screen->insert_delta, point.column()});
+        drag.end = {release.row() - m_screen->insert_delta, release.column()};
+        if (m_live_scroll_last_offset)
+                feed_mouse_event(release, 1, true, false);
+        if (drag.outgoing && m_live_scroll_last_offset)
+                drag.released = true;
+        else {
+                drag = {};
+                invalidate_all();
+        }
+}
+
+/* The application has already selected the destination rows. Keep both
+ * rasters aligned with the scrolling text, but choose between them at the
+ * pointer on each displayed frame, including the retained edge of a burst. */
+void
+Terminal::present_live_scroll_frame(cairo_t* cr, int offset, cairo_operator_t op) const noexcept
+{
+        auto const& drag = m_wheel_drag;
+        if (!drag || (offset && !drag.outgoing)) {
+                paint_live_scroll_frame(cr, offset, op);
+                return;
+        }
+
+        auto const& g = m_live_scroll_geometry;
+        auto const rect = offset ? m_live_scroll_animation.rect :
+                cairo_rectangle_int_t{g.border_left, g.border_top, int(m_column_count) * g.cell_width,
+                                      int(m_row_count) * g.cell_height};
+        auto const selection = drag.span(drag.released ? drag.end : wheel_drag_point(m_mouse_last_position, offset));
+        auto const top = selection.start_row(), bottom = selection.end_row();
+        auto const left = selection.start_column(), right = selection.end_column();
+        auto const dy = g.border_top + double(offset) / g.scale;
+        auto band = [&](auto row, auto count, auto x, auto width) {
+                auto const y1 = std::max(double(rect.y), dy + row * g.cell_height);
+                auto const y2 = std::min(double(rect.y + rect.height), dy + (row + count) * g.cell_height);
+                if (y2 > y1 && width > 0)
+                        cairo_rectangle(cr, g.border_left + x * g.cell_width, y1, width * g.cell_width, y2 - y1);
+        };
+        for (bool highlight : {false, true}) {
+                cairo_save(cr);
+                if (!highlight) {
+                        cairo_rectangle(cr, 0, 0, g.width, g.height);
+                        cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+                }
+                if (drag.rectangle || top == bottom) {
+                        band(top, bottom - top + 1, left, right - left);
+                } else {
+                        band(top, 1, left, m_column_count - left);
+                        band(top + 1, bottom - top - 1, 0, m_column_count);
+                        band(bottom, 1, 0, right);
+                }
+                cairo_clip(cr);
+                paint_live_scroll_frame(cr, offset, op, 0, highlight);
+                cairo_restore(cr);
+        }
+}
+
 void
 Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_t op,
-                                  int strip_height) const noexcept
+                                  int strip_height, bool highlight) const noexcept
 {
         auto const& animation = m_live_scroll_animation;
+        auto* frame = highlight ? m_wheel_drag.highlight.get() : m_live_scroll_frame.get();
+        auto* outgoing = highlight ? m_wheel_drag.outgoing.get() : animation.outgoing.get();
         auto rect = animation.paint_rect(m_live_scroll_geometry.cell_height);
         /* When retaining a burst, concatenate the outgoing pixels and the
          * newly displaced part of the current frame, even beyond the visible
@@ -11349,7 +11520,7 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
                 cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
                 cairo_clip(cr);
         }
-        cairo_set_source_surface(cr, m_live_scroll_frame.get(), 0, 0);
+        cairo_set_source_surface(cr, frame, 0, 0);
         cairo_paint(cr);
         cairo_restore(cr);
 
@@ -11366,7 +11537,7 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
                 cairo_clip(cr);
                 cairo_translate(cr, 0, rect.y + reveal);
                 cairo_scale(cr, 1, footer - reveal);
-                cairo_set_source_surface(cr, m_live_scroll_frame.get(), 0, -(animation.insert_bottom + separator));
+                cairo_set_source_surface(cr, frame, 0, -(animation.insert_bottom + separator));
                 cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
                 cairo_paint(cr);
                 cairo_restore(cr);
@@ -11378,7 +11549,7 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
                 cairo_set_operator(cr, op);
                 cairo_rectangle(cr, rect.x, bottom - gap, rect.width, animation.footer_height);
                 cairo_clip(cr);
-                cairo_set_source_surface(cr, m_live_scroll_frame.get(), 0, -gap);
+                cairo_set_source_surface(cr, frame, 0, -gap);
                 cairo_paint(cr);
                 cairo_restore(cr);
         }
@@ -11445,11 +11616,11 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
                         cairo_save(cr);
                         cairo_rectangle(cr, rect.x, top, rect.width, height);
                         cairo_clip(cr);
-                        cairo_set_source_surface(cr, m_live_scroll_frame.get(), 0, shift);
+                        cairo_set_source_surface(cr, frame, 0, shift);
                         cairo_paint(cr);
                         if (travel > 0) {
                                 auto const t = travel / fade;
-                                cairo_set_source_surface(cr, m_live_scroll_frame.get(), 0, offset);
+                                cairo_set_source_surface(cr, frame, 0, offset);
                                 cairo_paint_with_alpha(cr, t * t * (3. - 2. * t));
                         }
                         cairo_restore(cr);
@@ -11458,7 +11629,7 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
                         exclude(top, height);
                 }
         }
-        cairo_set_source_surface(cr, m_live_scroll_frame.get(), 0, offset);
+        cairo_set_source_surface(cr, frame, 0, offset);
         cairo_paint(cr);
         cairo_restore(cr);
 
@@ -11468,22 +11639,10 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
         if (remaining)
                 cairo_rectangle(cr, rect.x, bottom + animation.footer_height - gap, rect.width, gap);
         cairo_clip(cr);
-        cairo_set_source_surface(cr, animation.outgoing.get(),
+        cairo_set_source_surface(cr, outgoing,
                                  rect.x, animation.outgoing_y + double(pixel_offset - animation.strip_offset) / scale);
         cairo_paint(cr);
         cairo_restore(cr);
-}
-
-static auto
-make_live_surface(int width, int height, int scale) noexcept
-{
-        auto surface = vte::take_freeable(cairo_image_surface_create(
-                CAIRO_FORMAT_ARGB32, width * scale, height * scale));
-        if (cairo_surface_status(surface.get()) != CAIRO_STATUS_SUCCESS)
-                surface.reset();
-        else
-                cairo_surface_set_device_scale(surface.get(), scale, scale);
-        return surface;
 }
 
 bool
@@ -11566,15 +11725,28 @@ Terminal::prepare_live_reveal(LiveScrollAnimation& next, LiveScrollOperation con
 void
 Terminal::render_live_scroll_frame() noexcept
 {
-        if (std::exchange(m_live_scroll_frame_dirty, false)) {
-                auto frame_cr = vte::take_freeable(cairo_create(m_live_scroll_frame.get()));
+        if (!std::exchange(m_live_scroll_frame_dirty, false))
+                return;
+        auto render = [this](cairo_surface_t* surface) {
+                auto frame_cr = vte::take_freeable(cairo_create(surface));
                 if (!m_clear_background) {
                         cairo_set_operator(frame_cr.get(), CAIRO_OPERATOR_CLEAR);
                         cairo_paint(frame_cr.get());
                         cairo_set_operator(frame_cr.get(), CAIRO_OPERATOR_OVER);
                 }
                 draw_cairo(frame_cr.get());
+        };
+        auto& drag = m_wheel_drag;
+        if (drag) {
+                auto const& cursor = m_screen->cursor;
+                if (!m_selecting)
+                        drag.reported = drag.span({cursor.row - m_screen->insert_delta, cursor.col});
+                drag.layer = WheelDrag::Layer::HIGHLIGHT;
+                render(drag.highlight.get());
+                drag.layer = WheelDrag::Layer::TEXT;
         }
+        render(m_live_scroll_frame.get());
+        drag.layer = WheelDrag::Layer::NORMAL;
 }
 
 bool
@@ -11593,7 +11765,7 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                 else if (m_output_before && m_live_scroll_enabled)
                         ready = resolve_output_scroll();
                 if (!ready) {
-                        paint_live_scroll_frame(cr, offset, m_clear_background ? CAIRO_OPERATOR_SOURCE : CAIRO_OPERATOR_OVER);
+                        present_live_scroll_frame(cr, offset, m_clear_background ? CAIRO_OPERATOR_SOURCE : CAIRO_OPERATOR_OVER);
                         m_live_scroll_last_offset = offset;
                         request_live_scroll_tick();
                         return true;
@@ -11602,7 +11774,16 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
         set_repaint_deadline(0);
         m_sync_complete = false;
         m_output_before.reset();
-        auto const pending = std::exchange(m_live_scroll_pending, {});
+        auto pending = std::exchange(m_live_scroll_pending, {});
+        auto& drag = m_wheel_drag;
+        if (drag && pending.amount && !pending.insert_rows) {
+                /* Holding a drag at the edge also scrolls tmux, without
+                 * another wheel report. Track the confirmed row movement. */
+                pending.wheel = true;
+                drag.anchor.set_row(drag.anchor.row() - pending.amount);
+                if (drag.released)
+                        drag.end.set_row(drag.end.row() - pending.amount);
+        }
         if (std::exchange(m_live_scroll_pending_invalid, false)) {
                 m_live_scroll_animation = {};
                 offset = 0;
@@ -11672,14 +11853,23 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                 auto strip = height > 0 ? make_live_surface(rect.width, height, geometry.scale) : nullptr;
                 if (strip) {
                         auto const y = initial_offset > 0 ? rect.y : rect.y + rect.height - height;
-                        auto strip_cr = vte::take_freeable(cairo_create(strip.get()));
                         /* Advance unfinished travel before cropping any excess
                          * from this update. Never sample beyond the old frame. */
                         auto const source_offset = std::clamp(offset - skipped, std::min(0, offset), std::max(0, offset));
                         auto const crop = double(skipped - (offset - source_offset)) / geometry.scale;
-                        cairo_translate(strip_cr.get(), -rect.x, -y - crop);
-                        paint_live_scroll_frame(strip_cr.get(), handoff ? -source_offset : source_offset, CAIRO_OPERATOR_SOURCE,
-                                                pending.wheel ? height : 0);
+                        auto retain = [&](cairo_surface_t* surface, bool highlight) {
+                                auto strip_cr = vte::take_freeable(cairo_create(surface));
+                                cairo_translate(strip_cr.get(), -rect.x, -y - crop);
+                                paint_live_scroll_frame(strip_cr.get(), handoff ? -source_offset : source_offset,
+                                                        CAIRO_OPERATOR_SOURCE, pending.wheel ? height : 0, highlight);
+                        };
+                        retain(strip.get(), false);
+                        if (pending.wheel && drag) {
+                                auto selected = make_live_surface(rect.width, height, geometry.scale);
+                                if (selected)
+                                        retain(selected.get(), true);
+                                drag.outgoing = std::move(selected);
+                        }
                         /* Reversing the wheel subtracts the unfinished travel
                          * before choosing which edge of the old frame to keep. */
                         auto const distance = pending.wheel ? double(std::abs(initial_offset)) :
@@ -11713,8 +11903,16 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                 m_live_scroll_animation = {};
         }
 
+        if (!offset)
+                drag.outgoing.reset();
+        /* Fall back to the application's own rendition after release or
+         * if we could not retain a matching pair of outgoing strips. */
+        if (drag && (offset ? !drag.outgoing : drag.released)) {
+                drag = {};
+                m_live_scroll_frame_dirty = true;
+        }
         render_live_scroll_frame();
-        paint_live_scroll_frame(cr, offset, m_clear_background ? CAIRO_OPERATOR_SOURCE : CAIRO_OPERATOR_OVER);
+        present_live_scroll_frame(cr, offset, m_clear_background ? CAIRO_OPERATOR_SOURCE : CAIRO_OPERATOR_OVER);
         m_live_scroll_last_offset = offset;
 
         if (offset)
@@ -11781,7 +11979,7 @@ Terminal::widget_draw(cairo_t* cr) noexcept
                         auto* clock = gtk_widget_get_frame_clock(m_widget);
                         auto const now = clock ? gdk_frame_clock_get_frame_time(clock) : g_get_monotonic_time();
                         m_live_scroll_last_offset = live_scroll_offset(now);
-                        paint_live_scroll_frame(cr, m_live_scroll_last_offset, op);
+                        present_live_scroll_frame(cr, m_live_scroll_last_offset, op);
                 } else {
                         cairo_set_operator(cr, op);
                         cairo_set_source_surface(cr, m_sync_frame.get(), 0, 0);
@@ -12007,7 +12205,7 @@ Terminal::set_xfce_smooth_scroll_wheel(bool enabled,
         if (!enabled) {
                 stop_mouse_scroll_animation(true);
 #if VTE_GTK == 3
-                if (m_live_scroll_animation.wheel_duration || m_reported_wheel.direction) {
+                if (m_live_scroll_animation.wheel_duration || m_reported_wheel.direction || m_wheel_drag) {
                         reset_live_scroll();
                         invalidate_all();
                 }

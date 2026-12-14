@@ -6766,6 +6766,9 @@ try
 {
         g_return_if_fail(VTE_IS_TERMINAL(terminal));
         auto const impl = IMPL(terminal);
+#if VTE_GTK == 3
+        impl->begin_wheel_drag();
+#endif
         impl->stop_autoscroll();
         impl->m_selecting = false;
         impl->m_will_select_after_threshold = false;
