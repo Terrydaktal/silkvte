@@ -10747,7 +10747,10 @@ Terminal::set_synchronized_output(bool enabled) noexcept
 
         m_modes_private.set_CONTOUR_BATCHED_RENDERING(true);
         m_sync_complete = false;
-        set_repaint_deadline(0);
+        /* A succession of incomplete paints must share the original
+         * deadline until we actually present a new frame. */
+        if (!m_output_before)
+                set_repaint_deadline(0);
         /* SET is idempotent. A repeated SET must not extend a broken frame. */
         m_sync_timeout.schedule(250);
         if (!widget_mapped())
@@ -10984,6 +10987,19 @@ Terminal::resolve_output_scroll() noexcept
 
         auto const cursor_row = int(m_screen->cursor.row - m_screen->insert_delta);
         auto const cursor = m_modes_private.DEC_TEXT_CURSOR() ? cursor_row : -1;
+        /* A multiplexer can finish a paint between erasing the tail of
+         * a pane and redrawing its controls. Keep the last complete image
+         * briefly, including when the erase itself was synchronized. */
+        auto const rows = int(m_row_count);
+        auto const footer_start = rows - 5;
+        auto const occupied = [](auto row) { return row != 0; };
+        if (footer_start > 0 && (cursor < 0 || cursor >= footer_start) &&
+            (before[rows - 1] || before[rows - 2]) &&
+            std::none_of(after.begin() + footer_start, after.begin() + rows, occupied) &&
+            std::count_if(before.begin() + footer_start, before.begin() + rows, occupied) >= 2 &&
+            std::any_of(after.begin(), after.begin() + footer_start, occupied) &&
+            defer_live_repaint(40, true))
+                return false;
         auto const prompt_moved_up = cursor >= 0 && prompt_repositioned(before, after, m_row_count, cursor);
         if (prompt_moved_up) {
                 /* Only coalesce explicit frames when a prompt rises into
@@ -11011,7 +11027,7 @@ Terminal::resolve_output_scroll() noexcept
                 fixed_footer(before, after, m_row_count, cursor - 1);
         auto activity = activity_start(before, after, m_row_count, cursor_row, move.amount);
         if (activity < 0)
-                activity = panel_activity(*this, before, after, m_row_count, move);
+                activity = panel_activity(*this, before, after, rows, move);
         auto const fixed_activity = activity >= 0;
         auto const raised_prompt = prompt && !before[tail] && before[cursor + 1] == after[cursor] &&
                 matches_insert_shift(after, before, m_row_count, cursor, 1);

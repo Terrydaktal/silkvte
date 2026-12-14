@@ -497,27 +497,38 @@ viewer_scroll(gconstpointer data)
         gtk_widget_destroy(window);
 }
 
+#define FOOTER "\033[40;1HWorking\033[43;1H> prompt\033[44;1Hmodel usage\033[43;3H"
 #define PANEL "\033[30;1HWorking\033[32;1HQueued inputs\033[34;1HChoose a schedule" \
               "\033[36;1H1. Daily\033[38;1H2. Weekly\033[40;1H3. Never\033[43;1HSubmit\033[44;1H"
 
-enum Redraw { PANEL_PAIR, PANEL_ADJACENT };
+enum Redraw { PANEL_PAIR, PANEL_ADJACENT, CLEAR_TAIL, CLEAR_PANEL, CLEAR_VISIBLE };
 
 static const int redraw_rows[] = {
-        [PANEL_PAIR] = 3, [PANEL_ADJACENT] = 2
+        [PANEL_PAIR] = 3, [PANEL_ADJACENT] = 2, [CLEAR_PANEL] = 3, [CLEAR_VISIBLE] = 0
 };
+
+static gboolean
+has_panel(enum Redraw kind)
+{
+        return kind == PANEL_PAIR || kind == PANEL_ADJACENT || kind == CLEAR_PANEL;
+}
 
 static void
 redraw_frame(VteTerminal* term, enum Redraw kind, gboolean second)
 {
+        gboolean panel = has_panel(kind);
         int shift = second ? redraw_rows[kind] : 0;
         g_autoptr(GString) frame = g_string_new("\033[?2026h\033[?25l");
         g_string_append(frame, "\033[H\033[J");
-        int history = 23;
+        int history = panel ? 23 : 38;
         for (int r = 1; r <= history - shift; ++r)
                 g_string_append_printf(frame, "\033[%d;1H%s %d", r, second && !shift ? "diff" : "history", r + shift);
         if (shift)
                 g_string_append_printf(frame, "\033[%d;1H• Explored\r\n  └ Search in README", 25 - shift);
-        g_string_append(frame, "\033[25;1H• Ran ps\r\n    │ head\r\n    └ PID\r\n      123" PANEL);
+        if (panel)
+                g_string_append(frame, "\033[25;1H• Ran ps\r\n    │ head\r\n    └ PID\r\n      123" PANEL);
+        else
+                g_string_append(frame, FOOTER "\033[?25h");
         g_string_append(frame, "\033[?2026l");
         vte_terminal_feed(term, frame->str, frame->len);
 }
@@ -534,12 +545,35 @@ redraw(gconstpointer data)
         gtk_style_context_get_padding(gtk_widget_get_style_context(widget), GTK_STATE_FLAG_NORMAL, &pad);
         int scale = gtk_widget_get_scale_factor(widget);
         int h = scale * vte_terminal_get_char_height(term), top = scale * pad.top;
-        int bottom = 29;
+        int bottom = has_panel(kind) ? 29 : 39;
         int distance = redraw_rows[kind] * h;
         redraw_frame(term, kind, FALSE);
         pump(80000);
         presentation = g_get_monotonic_time();
         cairo_surface_t* before = snapshot(widget);
+        if (kind == CLEAR_TAIL || kind == CLEAR_PANEL || kind == CLEAR_VISIBLE) {
+                /* An erase can be delivered as a complete synchronized paint
+                 * before the rest of the pane. A real erase must still win. */
+                vte_terminal_feed(term, kind == CLEAR_VISIBLE ? "\033[24;1H\033[J\033[42;1H" :
+                                  "\033[?2026h\033[?25l\033[24;1H\033[J\033[?2026l", -1);
+                glong x, y;
+                int target = kind == CLEAR_VISIBLE ? 41 : 23;
+                gint64 deadline = g_get_monotonic_time() + G_USEC_PER_SEC;
+                do {
+                        g_main_context_iteration(NULL, FALSE);
+                        vte_terminal_get_cursor_position(term, &x, &y);
+                } while (y != target && g_get_monotonic_time() < deadline);
+                g_assert_cmpint(y, ==, target);
+                cairo_surface_t* held = snapshot(widget);
+                g_assert_cmpint(displacement(before, held, top, 44 * h, 0, 0), ==, 0);
+                cairo_surface_destroy(held);
+                if (kind == CLEAR_TAIL) {
+                        pump(100000);
+                        cairo_surface_t* cleared = snapshot(widget);
+                        g_assert_cmpint(displacement(before, cleared, top + 39 * h, 5 * h, 0, 0), ==, -1);
+                        cairo_surface_destroy(cleared);
+                }
+        }
         redraw_frame(term, kind, TRUE);
         pump(80000);
         int last = 0;
@@ -550,18 +584,21 @@ redraw(gconstpointer data)
                 cairo_surface_t* now = snapshot(widget);
                 /* The whole panel, including all separator rows, stays put. */
                 g_assert_cmpint(displacement(before, now, top + bottom * h, (44 - bottom) * h, 0, 0), ==, 0);
-                int travel = displacement(before, now, top + distance, 18 * h, last, distance);
-                g_assert_cmpint(travel, >=, last);
-                int left = distance - travel;
-                if (left > 0 && left < h) {
-                        /* The second heading moves with history even
-                         * when its text did not change. */
-                        int y = top + 24 * h;
-                        g_assert_cmpint(memcmp(scanline(before, y), scanline(now, y + left),
-                                               h * cairo_image_surface_get_stride(now)), ==, 0);
-                        intermediate = TRUE;
-                }
-                last = travel;
+                if (distance) {
+                        int travel = displacement(before, now, top + distance, 18 * h, last, distance);
+                        g_assert_cmpint(travel, >=, last);
+                        int left = distance - travel;
+                        if (left > 0 && left < h) {
+                                /* The second heading moves with history even
+                                 * when its text did not change. */
+                                int y = top + 24 * h;
+                                g_assert_cmpint(memcmp(scanline(before, y), scanline(now, y + left),
+                                                       h * cairo_image_surface_get_stride(now)), ==, 0);
+                                intermediate = TRUE;
+                        }
+                        last = travel;
+                } else if (tick == 2)
+                        g_assert_cmpint(displacement(before, now, top, 18 * h, 0, 0), ==, -1);
                 cairo_surface_destroy(now);
                 if (tick > 1 && last == distance)
                         break;
@@ -582,6 +619,9 @@ main(int argc, char** argv)
                 return 77;
         g_test_add_data_func("/motion/redraw/panel-pair", GINT_TO_POINTER(PANEL_PAIR), redraw);
         g_test_add_data_func("/motion/redraw/panel-adjacent", GINT_TO_POINTER(PANEL_ADJACENT), redraw);
+        g_test_add_data_func("/motion/redraw/clear-visible", GINT_TO_POINTER(CLEAR_VISIBLE), redraw);
+        g_test_add_data_func("/motion/redraw/clear-tail", GINT_TO_POINTER(CLEAR_TAIL), redraw);
+        g_test_add_data_func("/motion/redraw/clear-panel", GINT_TO_POINTER(CLEAR_PANEL), redraw);
         static const Replay cases[] = {
                 {"pi.txt", 3, 33, 120, 50, 70, 20},
                 {"codex.txt", 6, 31, 180, 50, 70, 20},
