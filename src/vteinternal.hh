@@ -755,7 +755,9 @@ public:
                 int clipped_height{};
                 bool wheel{};
                 bool redraw{};
+                int padding_rows{};
         };
+        using RepaintRows = std::array<uint64_t, 256>;
         struct LiveScrollAnimation {
                 vte::Freeable<cairo_surface_t> outgoing;
                 cairo_rectangle_int_t rect{};
@@ -768,8 +770,20 @@ public:
                 double wheel_tangent{};
                 double wheel_rate{};  // confirmed movement in device pixels per microsecond
                 double output_speed{1.};
+                int reveal_rows{};
+                int padding_rows{};
+                std::array<uint8_t, std::tuple_size_v<RepaintRows>> fade_steps{};
+
+                /* The padding below the last line is available for drawing
+                 * only. Keep it out of displacement and momentum calculations. */
+                auto paint_rect(int cell_height) const noexcept
+                {
+                        auto area = rect;
+                        if (reveal_rows)
+                                area.height += padding_rows * cell_height;
+                        return area;
+                }
         };
-        using RepaintRows = std::array<uint64_t, 256>;
         struct ReportedWheel {
                 RepaintRows before{};
                 int direction{};
@@ -1235,6 +1249,8 @@ public:
         int live_scroll_offset(int64_t now) noexcept;
         void retarget_reported_wheel(LiveScrollAnimation& next, GdkFrameClock* clock,
                                      int offset, int pixels) const noexcept;
+        void prepare_live_reveal(LiveScrollAnimation& next, LiveScrollOperation const& pending,
+                                 int offset, bool skipped) noexcept;
         void paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_t op,
                                      int strip_height = 0) const noexcept;
         bool draw_live_scroll(cairo_t* cr) noexcept;

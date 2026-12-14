@@ -106,6 +106,139 @@ check_reverse_index(void)
         gtk_widget_destroy(window);
 }
 
+/* Pi redraws its transcript above two blank rows, a spinner and a fixed
+ * composer. Direct output includes a line feed, tmux can repaint instead. */
+static void
+stream_frame(VteTerminal* terminal, int count, gboolean direct)
+{
+        g_autoptr(GString) frame = g_string_new("\033[?25l");
+        if (direct) {
+                g_string_append(frame, "\033[999;1H");
+                for (int i = 0; i < count; ++i)
+                        g_string_append(frame, "\r\n");
+        }
+        for (int row = 1; row <= 24; ++row) {
+                int const line = row + count;
+                g_string_append_printf(frame, "\033[%d;1H\033[2K", row);
+                if (count == 2 && row == 23)
+                        continue; /* Paragraph break before the new text. */
+                if (line == 16)
+                        g_string_append(frame, GREEN);
+                if (count && row == 24)
+                        g_string_append(frame, RED);
+                g_string_append_printf(frame, "line %d", line);
+        }
+        g_string_append_printf(frame, "\033[25;1H\033[J\033[48;2;0;0;0m    \033[0m"
+                               "\033[27;1H" BLUE "Working %d\r\n--------\r\n> prompt\r\n--------", count);
+        vte_terminal_feed(terminal, frame->str, frame->len);
+}
+
+static void
+check_stream(gconstpointer data)
+{
+        int const count = GPOINTER_TO_INT(data);
+        VteTerminal* terminal = VTE_TERMINAL(vte_terminal_new());
+        GtkWidget* window = make_window(terminal);
+        int const height = cell_height_pixels(terminal);
+        int const x = 2 * vte_terminal_get_char_width(terminal);
+        gint64 const deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+        int start = -1, footer = -1, travelled = 0;
+        gboolean early = FALSE, faded = FALSE;
+        stream_frame(terminal, 0, FALSE);
+        while (travelled < ABS(count) * height && g_get_monotonic_time() < deadline) {
+                if (!g_main_context_iteration(NULL, FALSE)) {
+                        g_usleep(1000);
+                        continue;
+                }
+                g_autoptr(GdkPixbuf) strip = pixel_strip(window, x);
+                int const green = marker_y(strip, 1);
+                int const blue = marker_y(strip, 2);
+                if (start < 0) {
+                        if (green < 0 || blue < 0)
+                                continue;
+                        start = green;
+                        footer = blue;
+                        stream_frame(terminal, ABS(count), count > 0);
+                        continue;
+                }
+                g_assert_cmpint(blue, ==, footer);
+                g_assert_cmpint(green, >=, 0);
+                g_assert_cmpint(start - green, >=, travelled);
+                travelled = start - green;
+                /* The incoming red row can be transparent or faded, but it
+                 * must never be sliced, detached or painted over the footer. */
+                int red = -1, pixels = 0;
+                for (int y = 0; y < footer; ++y) {
+                        const guchar* p = gdk_pixbuf_read_pixels(strip) + y * gdk_pixbuf_get_rowstride(strip);
+                        if (p[0] > 0 && !p[1] && !p[2]) {
+                                if (red < 0)
+                                        red = y;
+                                ++pixels;
+                                faded |= p[0] < 255;
+                        }
+                }
+                if (pixels || travelled == ABS(count) * height) {
+                        g_assert_cmpint(pixels, ==, height);
+                        g_assert_cmpint(red - green, ==, (8 + ABS(count)) * height);
+                        early |= red > footer - 3 * height;
+                }
+        }
+        g_assert_cmpint(travelled, ==, ABS(count) * height);
+        g_assert_true(early);
+        if (ABS(count) <= 2)
+                g_assert_true(faded);
+        gtk_widget_destroy(window);
+}
+
+/* When the status line moves up mid-scroll it owns the gap immediately.
+ * It must not travel with the transcript or be covered by its last line. */
+static void
+check_moving_footer(void)
+{
+        VteTerminal* terminal = VTE_TERMINAL(vte_terminal_new());
+        GtkWidget* window = make_window(terminal);
+        int const height = cell_height_pixels(terminal);
+        int const x = 2 * vte_terminal_get_char_width(terminal);
+        gint64 const deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+        int start = -1, footer = -1, travelled = 0;
+        gboolean moved = FALSE, repainted = FALSE;
+        stream_frame(terminal, 0, FALSE);
+        while (travelled < 2 * height && g_get_monotonic_time() < deadline) {
+                if (!g_main_context_iteration(NULL, FALSE)) {
+                        g_usleep(1000);
+                        continue;
+                }
+                g_autoptr(GdkPixbuf) strip = pixel_strip(window, x);
+                int const green = marker_y(strip, 1);
+                int const blue = marker_y(strip, 2);
+                if (start < 0) {
+                        if (green < 0 || blue < 0)
+                                continue;
+                        start = green;
+                        footer = blue;
+                        stream_frame(terminal, 2, TRUE);
+                        continue;
+                }
+                g_assert_cmpint(green, >=, 0);
+                g_assert_cmpint(start - green, >=, travelled);
+                travelled = start - green;
+                if (!moved && marker_y(strip, 0) > footer - 2 * height) {
+                        vte_terminal_feed(terminal, "\033[25;1H" BLUE "Working\033[27;1H\033[2K", -1);
+                        moved = TRUE;
+                }
+                if (repainted || blue != footer) {
+                        g_assert_true(moved);
+                        g_assert_cmpint(blue, ==, footer - 2 * height);
+                        if (!repainted)
+                                g_assert_cmpint(travelled, <, 2 * height);
+                        repainted = TRUE;
+                }
+        }
+        g_assert_true(repainted);
+        g_assert_cmpint(travelled, ==, 2 * height);
+        gtk_widget_destroy(window);
+}
+
 /* The application scrolls history and repaints the preview separately.
  * Mark the logical line that replaces the old preview in red. It must
  * travel with the green history marker right up to the fixed blue footer. */
@@ -313,6 +446,7 @@ check_full_screen(gconstpointer data)
                                         ++pixels;
                                 }
                         }
+                        g_assert_cmpint(pixels % height, ==, 0);
                         if (history - green == rows * height)
                                 g_assert_cmpint(pixels, ==, 2 * height);
                 }
@@ -408,6 +542,11 @@ main(int argc, char** argv)
         if (!gtk_init_check(&argc, &argv))
                 return 77;
         g_test_add_func("/live-scroll/reverse-index", check_reverse_index);
+        g_test_add_data_func("/live-scroll/stream/wrap", GINT_TO_POINTER(1), check_stream);
+        g_test_add_data_func("/live-scroll/stream/paragraph", GINT_TO_POINTER(2), check_stream);
+        g_test_add_data_func("/live-scroll/stream/repaint", GINT_TO_POINTER(-2), check_stream);
+        g_test_add_data_func("/live-scroll/stream/burst", GINT_TO_POINTER(5), check_stream);
+        g_test_add_func("/live-scroll/stream/moving-footer", check_moving_footer);
         g_test_add_data_func("/live-scroll/full/wrap", GINT_TO_POINTER(WRAP), check_full_screen);
         g_test_add_data_func("/live-scroll/full/edited-wrap", GINT_TO_POINTER(EDITED_WRAP), check_full_screen);
         g_test_add_data_func("/live-scroll/full/short-tool", GINT_TO_POINTER(SHORT_TOOL), check_full_screen);

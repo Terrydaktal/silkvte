@@ -385,8 +385,8 @@ Terminal::invalidate_rows(vte::grid::row_t row_start,
         int yend = row_to_pixel(row_end + 1) + std::max(cell_overflow_bottom(), VTE_LINE_WIDTH);
         /* More characters can arrive between two changes of pixel offset.
          * Invalidate their displaced position as well as their grid cells. */
-        if (!m_live_scroll_animation.wheel_duration && m_live_scroll_last_offset > 0) {
-                auto const area = m_live_scroll_animation.rect;
+        if (m_live_scroll_animation.reveal_rows && m_live_scroll_last_offset > 0) {
+                auto const area = m_live_scroll_animation.paint_rect(m_cell_height);
                 auto const bottom = area.y + area.height - m_border.top;
                 auto const scale = m_live_scroll_geometry.scale;
                 if (yend < bottom)
@@ -10761,10 +10761,42 @@ Terminal::resolve_output_scroll() noexcept
             wait_for_repaint(move.top ? move.top : move.bottom, move.amount))
                 return false;
 
+        /* A resized status block owns its new separator immediately. The
+         * last incoming row can use that blank without covering the status.
+         * Elsewhere only borrow gaps present in both frames. */
+        auto const padding_rows = [&](int bottom) {
+                if (bottom < 0 || !after[bottom])
+                        return 0;
+                if (fixed_activity && bottom == last_output)
+                        return 1;
+                for (int gap = 0; gap <= 2 && bottom + gap + 1 < m_row_count; ++gap) {
+                        auto const row = bottom + gap + 1;
+                        if (before[row] || after[row]) {
+                                /* A single blank can belong to a fixed panel.
+                                 * Only borrow it above the activity line of
+                                 * a separately anchored prompt. */
+                                if (gap == 1 && !(fixed_prompt && row == tail))
+                                        return 0;
+                                return before[row] && after[row] ? gap : 0;
+                        }
+                        if (cursor == row)
+                                break;
+                }
+                return 0;
+        };
         if (!move.amount && !pending.amount && fixed_activity && scrolling_up && previous_bottom < last_output) {
                 /* A delayed repaint can fill the live area after the history
                  * has started scrolling. Extend the existing trajectory. */
                 m_live_scroll_animation.rect.height = (last_output + 1) * m_cell_height;
+                gtk_widget_queue_draw(m_widget);
+        } else if (!move.amount && raised_activity && previous.reveal_rows && previous.padding_rows == 1 &&
+                   previous_bottom == tail - 1) {
+                /* The shorter heading arrived while the result was moving.
+                 * Follow the new gap without restarting the animation. */
+                m_live_scroll_animation.rect.height -= m_cell_height;
+                gtk_widget_queue_draw(m_widget);
+        } else if (previous.reveal_rows && previous.padding_rows != padding_rows(previous_bottom)) {
+                m_live_scroll_animation.reveal_rows = 0;
                 gtk_widget_queue_draw(m_widget);
         }
 
@@ -10807,6 +10839,9 @@ Terminal::resolve_output_scroll() noexcept
                 m_live_scroll_pending_invalid = false;
                 queue_live_scroll(move.top, move.bottom, 0, m_column_count - 1, move.amount);
                 pending.redraw = true;
+                if (move.top == 0 && move.amount > 0 &&
+                    (page || fixed_footer(before, after, m_row_count, move.bottom)))
+                        pending.padding_rows = padding_rows(move.bottom);
                 return true;
         }
 
@@ -10830,6 +10865,7 @@ Terminal::resolve_output_scroll() noexcept
             rect.y == m_border.top && rect.height >= (m_row_count - 1) * m_cell_height + 1 &&
             fixed_footer(before, after, m_row_count, move.bottom)) {
                 pending.clipped_height = (move.bottom + 1) * m_cell_height;
+                pending.padding_rows = padding_rows(move.bottom);
         }
         return true;
 }
@@ -11022,7 +11058,7 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
                                   int strip_height) const noexcept
 {
         auto const& animation = m_live_scroll_animation;
-        auto rect = animation.rect;
+        auto rect = animation.paint_rect(m_live_scroll_geometry.cell_height);
         /* When retaining a burst, concatenate the outgoing pixels and the
          * newly displaced part of the current frame, even beyond the visible
          * edge. Normal draws stay clipped to the scroll region. */
@@ -11056,6 +11092,52 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
         cairo_set_operator(cr, op);
         cairo_rectangle(cr, rect.x, current_top, rect.width, rect.height - outgoing_height);
         cairo_clip(cr);
+        if (animation.reveal_rows && pixel_offset > 0 && !strip_height) {
+                /* Reveal a whole incoming row at once. During a burst, skip
+                 * rows still below the gap and cover the partial row with
+                 * the first blank row. Fade over a fraction of a cell of
+                 * actual travel, keeping the transcript on one timeline. */
+                auto const height = m_live_scroll_geometry.cell_height;
+                auto const cell = height * scale;
+                auto const transcript_end = animation.rect.y + animation.rect.height;
+                auto const padding = animation.padding_rows;
+                auto const exclude = [&](double y, int band_height) {
+                        cairo_rectangle(cr, rect.x, rect.y, rect.width, rect.height);
+                        cairo_rectangle(cr, rect.x, y, rect.width, band_height);
+                        cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+                        cairo_clip(cr);
+                };
+                auto const first = std::max(0, pixel_offset / cell - padding);
+                /* Fast multi-line results can travel more than the usual
+                 * fade in one refresh. Give the leading rows more travel,
+                 * keeping the short fade for the final line and typing. */
+                /* At most two fading rows and one partial row below. */
+                for (int i = first; i <= first + 2 && i < repaint_max_rows; ++i) {
+                        auto const fade = 0.23 * cell * (1 + animation.fade_steps[i]);
+                        auto travel = (i + padding) * cell - pixel_offset;
+                        if (i < animation.reveal_rows)
+                                travel = std::min(travel, animation.strip_offset - pixel_offset);
+                        if (travel >= fade)
+                                break;
+
+                        auto const shift = offset - (i + 1) * height;
+                        auto const top = transcript_end + shift;
+                        cairo_save(cr);
+                        cairo_rectangle(cr, rect.x, top, rect.width, height);
+                        cairo_clip(cr);
+                        cairo_set_source_surface(cr, m_live_scroll_frame.get(), 0, shift);
+                        cairo_paint(cr);
+                        if (travel > 0) {
+                                auto const t = travel / fade;
+                                cairo_set_source_surface(cr, m_live_scroll_frame.get(), 0, offset);
+                                cairo_paint_with_alpha(cr, t * t * (3. - 2. * t));
+                        }
+                        cairo_restore(cr);
+
+                        /* Exclude this band from the full-opacity pass. */
+                        exclude(top, height);
+                }
+        }
         cairo_set_source_surface(cr, m_live_scroll_frame.get(), 0, offset);
         cairo_paint(cr);
         cairo_restore(cr);
@@ -11106,6 +11188,34 @@ Terminal::prepare_live_scroll_frame() noexcept
                 m_live_scroll_screen = m_screen;
         }
         return bool(m_live_scroll_frame);
+}
+
+void
+Terminal::prepare_live_reveal(LiveScrollAnimation& next, LiveScrollOperation const& pending,
+                              int offset, bool skipped) noexcept
+{
+        auto const& geometry = m_live_scroll_geometry;
+        auto const cell = geometry.cell_height * geometry.scale;
+        next.padding_rows = pending.padding_rows;
+        next.reveal_rows = std::min(pending.amount, next.strip_offset / cell);
+        if (next.padding_rows != 1 || !next.reveal_rows)
+                return;
+
+        /* Attach the fade to each incoming row. Seven extra steps keep
+         * even a fast result's fade under two cells of travel. */
+        for (int i = 0; i < next.reveal_rows; ++i)
+                next.fade_steps[i] = std::min(i, 7);
+
+        auto& previous = m_live_scroll_animation;
+        auto const& rect = next.rect;
+        if (skipped || offset < 0 || (offset && (previous.rect.height != rect.height ||
+            previous.padding_rows != 1 || !previous.reveal_rows)))
+                return;
+
+        if (offset) {
+                auto const count = std::min(offset / cell + 2, repaint_max_rows - next.reveal_rows);
+                std::copy_n(previous.fade_steps.begin(), count, next.fade_steps.begin() + next.reveal_rows);
+        }
 }
 
 void
@@ -11202,6 +11312,8 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                                 ? m_live_scroll_animation.velocity : 0.;
                         auto next = LiveScrollAnimation{std::move(strip), rect, y, initial_offset,
                                                         std::min(distance, double(limit)), velocity, now};
+                        if (pending.padding_rows)
+                                prepare_live_reveal(next, pending, offset, skipped != 0);
                         if (pending.wheel)
                                 retarget_reported_wheel(next, frame_clock, offset, pixels);
                         else if (offset && !layout_change) {
@@ -11244,7 +11356,8 @@ Terminal::request_live_scroll_tick() noexcept
                                 }
                                 auto const next_offset = terminal.live_scroll_offset(gdk_frame_clock_get_frame_time(clock));
                                 if (next_offset != terminal.m_live_scroll_last_offset) {
-                                        auto const& rect = terminal.m_live_scroll_animation.rect;
+                                        auto const& animation = terminal.m_live_scroll_animation;
+                                        auto rect = animation.paint_rect(terminal.m_live_scroll_geometry.cell_height);
                                         /* VTE shares its parent's GdkWindow.
                                          * Account for tab bars and other insets
                                          * just as in invalidate_rows(). */
