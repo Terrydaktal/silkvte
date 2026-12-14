@@ -11190,6 +11190,21 @@ Terminal::resolve_output_scroll() noexcept
                 return true;
         }
 
+        /* A reverse index can reserve space for a rewrite of the whole
+         * transcript, even when none of the history survives. If the
+         * controls were repainted in place, animating the provisional
+         * insert would show both the old and new footer. */
+        auto const insert_top = (rect.y - m_border.top) / int(m_cell_height);
+        if (pending.amount < 0 && pending.amount > -rows &&
+            rect.y + rect.height >= m_border.top + rows * m_cell_height &&
+            before[rows - 1] && before[rows - 1] == after[rows - 1] &&
+            fixed_footer(before, after, rows, std::max(footer_start, insert_top) - 1) &&
+            before[rows - 1 + pending.amount] != after[rows - 1]) {
+                pending = {};
+                m_live_scroll_pending_invalid = false;
+                return true;
+        }
+
         /* Committing a preview can reserve and then overwrite all of its
          * lines. An anchored prompt below those lines rules out an actual
          * downward scroll even when none of the revised text matches. */
@@ -11198,9 +11213,8 @@ Terminal::resolve_output_scroll() noexcept
                 /* If the composer is redrawn separately, let the transcript
                  * finish moving. Never trade its pending offset for a small
                  * opposite movement below the unchanged history. */
-                auto const rows = (rect.y - m_border.top) / m_cell_height;
-                if (rows >= repaint_min_distinct_rows && rows <= m_row_count &&
-                    std::equal(before.begin(), before.begin() + rows, after.begin())) {
+                if (insert_top >= repaint_min_distinct_rows && insert_top <= rows &&
+                    std::equal(before.begin(), before.begin() + insert_top, after.begin())) {
                         pending = {};
                         m_live_scroll_pending_invalid = false;
                 }

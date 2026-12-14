@@ -501,10 +501,10 @@ viewer_scroll(gconstpointer data)
 #define PANEL "\033[30;1HWorking\033[32;1HQueued inputs\033[34;1HChoose a schedule" \
               "\033[36;1H1. Daily\033[38;1H2. Weekly\033[40;1H3. Never\033[43;1HSubmit\033[44;1H"
 
-enum Redraw { PANEL_PAIR, PANEL_ADJACENT, CLEAR_TAIL, CLEAR_PANEL, CLEAR_VISIBLE };
+enum Redraw { PANEL_PAIR, PANEL_ADJACENT, CLEAR_TAIL, CLEAR_PANEL, CLEAR_VISIBLE, INSERT_TAIL, INSERT_SCREEN };
 
 static const int redraw_rows[] = {
-        [PANEL_PAIR] = 3, [PANEL_ADJACENT] = 2, [CLEAR_PANEL] = 3, [CLEAR_VISIBLE] = 0
+        [PANEL_PAIR] = 3, [PANEL_ADJACENT] = 2, [CLEAR_PANEL] = 3, [INSERT_SCREEN] = 0
 };
 
 static gboolean
@@ -519,6 +519,8 @@ redraw_frame(VteTerminal* term, enum Redraw kind, gboolean second)
         gboolean panel = has_panel(kind);
         int shift = second ? redraw_rows[kind] : 0;
         g_autoptr(GString) frame = g_string_new("\033[?2026h\033[?25l");
+        if (second && (kind == INSERT_TAIL || kind == INSERT_SCREEN))
+                g_string_append(frame, kind == INSERT_TAIL ? "\033[31;r\033[31;1H\033[3T\033[r" : "\033[3T");
         g_string_append(frame, "\033[H\033[J");
         int history = panel ? 23 : 38;
         for (int r = 1; r <= history - shift; ++r)
@@ -622,6 +624,8 @@ main(int argc, char** argv)
         g_test_add_data_func("/motion/redraw/clear-visible", GINT_TO_POINTER(CLEAR_VISIBLE), redraw);
         g_test_add_data_func("/motion/redraw/clear-tail", GINT_TO_POINTER(CLEAR_TAIL), redraw);
         g_test_add_data_func("/motion/redraw/clear-panel", GINT_TO_POINTER(CLEAR_PANEL), redraw);
+        g_test_add_data_func("/motion/redraw/insert-tail", GINT_TO_POINTER(INSERT_TAIL), redraw);
+        g_test_add_data_func("/motion/redraw/insert-screen", GINT_TO_POINTER(INSERT_SCREEN), redraw);
         static const Replay cases[] = {
                 {"pi.txt", 3, 33, 120, 50, 70, 20},
                 {"codex.txt", 6, 31, 180, 50, 70, 20},
