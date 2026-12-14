@@ -3863,7 +3863,12 @@ Terminal::connect_pty_read()
 
         _vte_debug_print (vte::debug::category::IO, "Adding PTY input source");
 
-        m_pty_input_source = g_unix_fd_add_full(VTE_CHILD_INPUT_PRIORITY,
+        auto priority = VTE_CHILD_INPUT_PRIORITY;
+#if VTE_GTK == 3
+        if (m_repaint_deadline)
+                priority = GDK_PRIORITY_REDRAW;
+#endif
+        m_pty_input_source = g_unix_fd_add_full(priority,
                                                 pty()->fd(),
                                                 (GIOCondition)(G_IO_IN | G_IO_PRI | G_IO_HUP | G_IO_ERR),
                                                 (GUnixFDSourceFunc)io_read_cb,
@@ -10491,12 +10496,26 @@ Terminal::wait_for_repaint(int boundary, int amount) noexcept
         return defer_live_repaint(40);
 }
 
+void
+Terminal::set_repaint_deadline(int64_t deadline) noexcept
+{
+        if (deadline == m_repaint_deadline)
+                return;
+        m_repaint_deadline = deadline;
+        /* Continuous frame callbacks can starve an idle PTY read. While
+         * waiting for a split redraw, let its remaining bytes run at the
+         * same priority as the paint that needs them. */
+        if (m_pty_input_source)
+                if (auto source = g_main_context_find_source_by_id(nullptr, m_pty_input_source))
+                        g_source_set_priority(source, deadline ? GDK_PRIORITY_REDRAW : VTE_CHILD_INPUT_PRIORITY);
+}
+
 bool
 Terminal::defer_live_repaint(unsigned milliseconds) noexcept
 {
         auto const now = g_get_monotonic_time();
         if (!m_repaint_deadline)
-                m_repaint_deadline = now + milliseconds * G_TIME_SPAN_MILLISECOND;
+                set_repaint_deadline(now + milliseconds * G_TIME_SPAN_MILLISECOND);
         return now < m_repaint_deadline;
 }
 
@@ -10693,7 +10712,7 @@ Terminal::reset_live_scroll() noexcept
                 m_live_scroll_tick = 0;
         }
         m_live_scroll_last_offset = 0;
-        m_repaint_deadline = 0;
+        set_repaint_deadline(0);
         m_reported_wheel.direction = 0;
         m_output_before.reset();
         m_live_scroll_frame.reset();
@@ -10953,7 +10972,7 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                         return true;
                 }
         }
-        m_repaint_deadline = 0;
+        set_repaint_deadline(0);
         m_output_before.reset();
         auto const pending = std::exchange(m_live_scroll_pending, {});
         if (std::exchange(m_live_scroll_pending_invalid, false)) {

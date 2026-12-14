@@ -1213,6 +1213,7 @@ public:
         bool live_scroll_allowed() const noexcept;
         void note_reported_wheel(int direction, unsigned reports) noexcept;
         bool wait_for_repaint(int boundary, int amount) noexcept;
+        void set_repaint_deadline(int64_t deadline) noexcept;
         bool defer_live_repaint(unsigned milliseconds) noexcept;
         bool resolve_reported_wheel() noexcept;
         bool resolve_output_scroll() noexcept;
