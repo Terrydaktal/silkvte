@@ -783,12 +783,18 @@ public:
                 } preview{};
                 int insert_bottom{};  // final top of the displaced prompt, in widget coordinates
                 int insert_mask{};    // replaced preview above the old prompt, in device pixels
+                int footer_height{};  // prompt moves down before the first upward scroll
 
                 int remaining_mask(int offset) const noexcept
                 {
                         if (!insert_mask || offset >= 0)
                                 return 0;
                         return int(std::lround(double(insert_mask) * offset / strip_offset));
+                }
+
+                int remaining_fill(int offset) const noexcept
+                {
+                        return footer_height && offset > strip_offset ? offset - strip_offset : 0;
                 }
 
                 /* The padding below the last line is available for drawing

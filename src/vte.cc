@@ -10955,11 +10955,25 @@ Terminal::resolve_output_scroll() noexcept
                  (raised_prompt && move.bottom == last_output));
         if (move.amount && (page || history_only || !pending.amount ||
                             (move.top == 0 && (pending.amount < 0 || m_live_scroll_pending_invalid)))) {
+                /* The first result to fill the screen can push the prompt down
+                 * and scroll the history up in one paint. The match ends at
+                 * the old boundary, but the result fills the newly freed rows
+                 * too. tmux may repaint history instead of sending the second
+                 * scroll command that would invalidate the pending insert. */
+                int insert_rows = 0;
+                if (lower_insert && (m_live_scroll_pending_invalid || fills_blank_rows) &&
+                    rect.y == m_border.top + (move.bottom + 1) * m_cell_height &&
+                    matches_insert_shift(before, after, m_row_count, move.bottom + 1, -pending.amount)) {
+                        if (fills_blank_rows)
+                                insert_rows = -pending.amount;
+                        move.bottom -= pending.amount;
+                }
                 pending = {};
                 m_live_scroll_pending_invalid = false;
                 queue_live_scroll(move.top, move.bottom, 0, m_column_count - 1, move.amount);
                 pending.redraw = true;
-                if (move.top == 0 && move.amount > 0 &&
+                pending.insert_rows = insert_rows;
+                if (!insert_rows && move.top == 0 && move.amount > 0 &&
                     (page || fixed_footer(before, after, m_row_count, move.bottom)))
                         prepare_reveal();
                 return true;
@@ -11232,6 +11246,12 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
                 rect.height = strip_height;
         }
         auto const scale = m_live_scroll_geometry.scale;
+        /* A single result can fill the remaining space and scroll. Spend
+         * the first part of the travel on the prompt, keeping history at
+         * its original position until the prompt reaches the bottom. */
+        auto const remaining = animation.remaining_fill(pixel_offset);
+        pixel_offset -= remaining;
+        auto const gap = double(remaining) / scale;
         auto const offset = double(pixel_offset) / scale;
         /* Uncover the inserted rows from the top as the prompt descends.
          * When replacing a preview, the edge travels farther than the
@@ -11245,7 +11265,8 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
         cairo_set_operator(cr, op);
         if (pixel_offset) {
                 cairo_rectangle(cr, 0, 0, m_live_scroll_geometry.width, m_live_scroll_geometry.height);
-                cairo_rectangle(cr, rect.x, rect.y + reveal, rect.width, rect.height - reveal);
+                cairo_rectangle(cr, rect.x, rect.y + reveal, rect.width,
+                                rect.height - reveal + (remaining ? animation.footer_height : 0));
                 cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
                 cairo_clip(cr);
         }
@@ -11272,13 +11293,24 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
                 cairo_restore(cr);
         }
 
+        auto const bottom = rect.y + rect.height;
+        if (remaining) {
+                cairo_save(cr);
+                cairo_set_operator(cr, op);
+                cairo_rectangle(cr, rect.x, bottom - gap, rect.width, animation.footer_height);
+                cairo_clip(cr);
+                cairo_set_source_surface(cr, m_live_scroll_frame.get(), 0, -gap);
+                cairo_paint(cr);
+                cairo_restore(cr);
+        }
+
         /* The new frame enters at one edge while the retained strip leaves at the other. */
         auto const outgoing_height = std::min(std::abs(offset), double(rect.height));
         auto const outgoing_top = offset > 0 ? rect.y : rect.y + rect.height - outgoing_height;
         auto const current_top = rect.y + (offset > 0 ? outgoing_height : footer);
         cairo_save(cr);
         cairo_set_operator(cr, op);
-        cairo_rectangle(cr, rect.x, current_top, rect.width, rect.height - outgoing_height - footer);
+        cairo_rectangle(cr, rect.x, current_top, rect.width, rect.height - outgoing_height - footer - gap);
         cairo_clip(cr);
         if (animation.reveal_rows && pixel_offset > 0 && !strip_height) {
                 /* Reveal a whole incoming row at once. During a burst, skip
@@ -11354,6 +11386,8 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
         cairo_save(cr);
         cairo_set_operator(cr, op);
         cairo_rectangle(cr, rect.x, outgoing_top, rect.width, outgoing_height);
+        if (remaining)
+                cairo_rectangle(cr, rect.x, bottom + animation.footer_height - gap, rect.width, gap);
         cairo_clip(cr);
         cairo_set_source_surface(cr, animation.outgoing.get(),
                                  rect.x, animation.outgoing_y + double(pixel_offset - animation.strip_offset) / scale);
@@ -11503,11 +11537,19 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                 auto const& previous = m_live_scroll_animation;
                 auto const& old = previous.rect;
                 auto const insert_height = pending.insert_rows * geometry.cell_height;
+                /* The first real scroll may arrive while an insert is still
+                 * opening. Keep the remaining descent ahead of the upward
+                 * travel and sample the old frame in its original direction. */
+                auto const handoff = offset < 0 && previous.insert_bottom && pending.amount > 0 &&
+                        !pending.wheel && rect.x == old.x && rect.width == old.width &&
+                        previous.insert_bottom + insert_height == rect.y + rect.height;
                 auto const same_edge = !pending.wheel && rect.x == old.x && rect.width == old.width &&
                         (pending.amount > 0 ? rect.y == old.y : rect.y + rect.height == old.y + old.height);
-                if (offset && ((!same_edge && !gdk_rectangle_equal(&rect, &old)) ||
-                               pending.wheel != bool(previous.wheel_duration) ||
-                               (!pending.wheel && (offset < 0) != (pending.amount < 0)))) {
+                if (handoff) {
+                        offset = -offset;
+                } else if (offset && ((!same_edge && !gdk_rectangle_equal(&rect, &old)) ||
+                                      pending.wheel != bool(previous.wheel_duration) ||
+                                      (!pending.wheel && (offset < 0) != (pending.amount < 0)))) {
                         m_live_scroll_animation = {};
                         offset = 0;
                 }
@@ -11526,32 +11568,38 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                         rect.height += rect.y - first;
                         rect.y = first;
                 }
-                auto const pixels = pending.amount * geometry.cell_height * geometry.scale;
+                auto const added = pending.amount > 0 ? insert_height * geometry.scale : 0;
+                auto const pixels = pending.amount * geometry.cell_height * geometry.scale + added;
+                auto const fill = added + (handoff ? offset : previous.remaining_fill(offset));
                 auto const total_offset = offset + pixels;
                 auto const viewport_limit = (rect.height - 1) * geometry.scale;
                 /* The lag setting bounds accumulating output. A single
                  * large redraw (e.g. a completion report) must transition
                  * from the old image instead of skipping its first rows. */
                 auto const backlog = live_scroll_backlog_pixels();
-                auto const layout_change = pending.redraw && std::abs(pixels) > backlog;
+                auto const layout_change = fill || (pending.redraw && std::abs(pixels) > backlog);
                 /* Retain up to one extra screen only when a wheel burst
                  * overtakes the animation. Dropping the excess here jumps
                  * straight past rows before the new speed takes effect. */
                 auto const limit = pending.wheel ? 2 * viewport_limit :
                         layout_change ? viewport_limit : std::min(viewport_limit, backlog);
                 auto const initial_offset = std::clamp(total_offset, -limit, limit);
-                auto const height = (std::abs(initial_offset) + geometry.scale - 1) / geometry.scale;
+                auto const skipped = total_offset - initial_offset;
+                auto const gap = fill ? std::max(0, fill - skipped) : 0;
+                /* The first overflow needs the old blank space at the bottom
+                 * as well as the rows leaving at the top. */
+                auto const height = gap ? int(m_row_count) * geometry.cell_height :
+                        (std::abs(initial_offset) + geometry.scale - 1) / geometry.scale;
                 auto strip = height > 0 ? make_live_surface(rect.width, height, geometry.scale) : nullptr;
                 if (strip) {
                         auto const y = initial_offset > 0 ? rect.y : rect.y + rect.height - height;
-                        auto const skipped = total_offset - initial_offset;
                         auto strip_cr = vte::take_freeable(cairo_create(strip.get()));
                         /* Advance unfinished travel before cropping any excess
                          * from this update. Never sample beyond the old frame. */
                         auto const source_offset = std::clamp(offset - skipped, std::min(0, offset), std::max(0, offset));
                         auto const crop = double(skipped - (offset - source_offset)) / geometry.scale;
                         cairo_translate(strip_cr.get(), -rect.x, -y - crop);
-                        paint_live_scroll_frame(strip_cr.get(), source_offset, CAIRO_OPERATOR_SOURCE,
+                        paint_live_scroll_frame(strip_cr.get(), handoff ? -source_offset : source_offset, CAIRO_OPERATOR_SOURCE,
                                                 pending.wheel ? height : 0);
                         /* Reversing the wheel subtracts the unfinished travel
                          * before choosing which edge of the old frame to keep. */
@@ -11559,11 +11607,13 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                                 (offset ? m_live_scroll_animation.distance : 0) + std::abs(pixels);
                         auto const velocity = offset && (offset < 0) == (initial_offset < 0)
                                 ? m_live_scroll_animation.velocity : 0.;
-                        auto next = LiveScrollAnimation{std::move(strip), rect, y, initial_offset,
+                        auto next = LiveScrollAnimation{std::move(strip), rect, y, initial_offset - gap,
                                                         std::min(distance, double(limit)), velocity, now};
                         next.insert_bottom = insert_bottom;
                         next.insert_mask = insert_mask;
-                        if (pending.padding_rows)
+                        if (gap)
+                                next.footer_height = height - rect.height;
+                        else if (pending.padding_rows)
                                 prepare_live_reveal(next, pending, offset, skipped != 0);
                         if (pending.wheel)
                                 retarget_reported_wheel(next, frame_clock, offset, pixels);
@@ -11609,6 +11659,8 @@ Terminal::request_live_scroll_tick() noexcept
                                 if (next_offset != terminal.m_live_scroll_last_offset) {
                                         auto const& animation = terminal.m_live_scroll_animation;
                                         auto rect = animation.paint_rect(terminal.m_live_scroll_geometry.cell_height);
+                                        if (animation.remaining_fill(terminal.m_live_scroll_last_offset))
+                                                rect.height += animation.footer_height;
                                         /* VTE shares its parent's GdkWindow.
                                          * Account for tab bars and other insets
                                          * just as in invalidate_rows(). */

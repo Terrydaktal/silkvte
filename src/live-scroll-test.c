@@ -272,6 +272,122 @@ check_insert_tools(gconstpointer data)
         gtk_widget_destroy(window);
 }
 
+/* A fourteen-line result fits two rows below the old transcript, then
+ * scrolls twelve rows off the top. Its last line must enter with the diff. */
+static void
+check_first_overflow(gconstpointer data)
+{
+        VteTerminal* terminal = VTE_TERMINAL(vte_terminal_new());
+        GtkWidget* window = make_window(terminal);
+        int const height = cell_height_pixels(terminal);
+        int const x = 2 * vte_terminal_get_char_width(terminal);
+        g_autoptr(GString) frame = g_string_new(NULL);
+        for (int i = 1; i < 23; ++i)
+                g_string_append_printf(frame, "history %d\r\n", i);
+        g_string_append(frame, RED "answer\033[25;1H" GREEN "Working\033[28;1H> prompt\r\n\r\nmodel usage");
+        vte_terminal_feed(terminal, frame->str, frame->len);
+
+        int start = -1, prompt = -1, distance = 0, growth = 0;
+        gboolean intermediate = FALSE, expanding = FALSE;
+        gint64 const deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+        while (distance < 12 * height && g_get_monotonic_time() < deadline) {
+                if (!g_main_context_iteration(NULL, FALSE)) {
+                        g_usleep(1000);
+                        continue;
+                }
+                g_autoptr(GdkPixbuf) strip = pixel_strip(window, x);
+                int const red = marker_y(strip, 0);
+                int const green = marker_y(strip, 1);
+                int const blue = marker_y(strip, 2);
+                if (start < 0) {
+                        if (red < 0 || green < 0)
+                                continue;
+                        start = red;
+                        prompt = green;
+                        g_string_assign(frame, "\033[24;r\033[24;1H\033M\033M\033[r");
+                        if (GPOINTER_TO_INT(data)) {
+                                g_string_append(frame, "\033[1;25r\033[12S\033[r");
+                        } else {
+                                /* tmux forwards the insertion, then repaints
+                                 * history without a separate scroll command. */
+                                for (int row = 1; row <= 10; ++row)
+                                        g_string_append_printf(frame, "\033[%d;1H\033[Khistory %d", row, row + 12);
+                                g_string_append(frame, "\033[11;1H\033[K" RED "answer");
+                        }
+                        for (int row = 12; row < 25; ++row)
+                                g_string_append_printf(frame, "\033[%d;1H\033[Kdiff %d", row, row);
+                        g_string_append(frame, "\033[25;1H" BLUE "last change\033[30;7H");
+                        vte_terminal_feed(terminal, frame->str, frame->len);
+                        continue;
+                }
+                g_assert_cmpint(red, >=, 0);
+                g_assert_cmpint(start - red, >=, distance);
+                distance = start - red;
+                g_assert_cmpint(green - prompt, >=, growth);
+                growth = green - prompt;
+                g_assert_cmpint(growth, <=, 2 * height);
+                expanding |= growth > 0 && growth < 2 * height;
+                if (distance)
+                        g_assert_cmpint(growth, ==, 2 * height);
+                intermediate |= distance % height != 0;
+                if (blue >= 0 || distance == 12 * height)
+                        g_assert_cmpint(blue - red, ==, 14 * height);
+        }
+        g_assert_cmpint(distance, ==, 12 * height);
+        g_assert_true(expanding);
+        g_assert_true(intermediate);
+        gtk_widget_destroy(window);
+}
+
+/* More output can arrive during the reveal, first switching the direction
+ * of the scroll command and then extending the pending upward scroll. */
+static void
+check_insert_overflow(void)
+{
+        VteTerminal* terminal = VTE_TERMINAL(vte_terminal_new());
+        GtkWidget* window = make_window(terminal);
+        int const height = cell_height_pixels(terminal);
+        int const x = 2 * vte_terminal_get_char_width(terminal);
+        int start = -1, prompt = -1, growth = 0, distance = 0, sent = 0;
+        gint64 const deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+        vte_terminal_feed(terminal, "\033[13;1H" RED "answer\r\n" GREEN "Working"
+                          "\033[22;1H> prompt\r\n\r\nmodel usage", -1);
+        while (distance < 4 * height && g_get_monotonic_time() < deadline) {
+                if (!g_main_context_iteration(NULL, FALSE)) {
+                        g_usleep(1000);
+                        continue;
+                }
+                g_autoptr(GdkPixbuf) strip = pixel_strip(window, x);
+                int const red = marker_y(strip, 0);
+                int const green = marker_y(strip, 1);
+                if (start < 0) {
+                        if (red < 0 || green < 0)
+                                continue;
+                        start = red;
+                        prompt = green;
+                        vte_terminal_feed(terminal, "\033[14;r\033[14;1H\033[8L\033[r"
+                                          "\033[14;1Hone\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven\r\neight", -1);
+                        continue;
+                }
+                g_assert_cmpint(red, >=, 0);
+                g_assert_cmpint(green - prompt, >=, growth);
+                g_assert_cmpint(start - red, >=, distance);
+                growth = green - prompt;
+                distance = start - red;
+                g_assert_cmpint(growth, <=, 8 * height);
+                if (distance)
+                        g_assert_cmpint(growth, ==, 8 * height);
+                if (sent < 2 && growth >= (sent + 1) * height) {
+                        g_assert_cmpint(growth, <, 8 * height);
+                        vte_terminal_feed(terminal, "\033[1;21r\033[2S\033[r\033[20;1Hnext\r\nmore", -1);
+                        ++sent;
+                }
+        }
+        g_assert_cmpint(sent, ==, 2);
+        g_assert_cmpint(distance, ==, 4 * height);
+        gtk_widget_destroy(window);
+}
+
 /* Pi redraws its transcript above two blank rows, a spinner and a fixed
  * composer. Direct output includes a line feed, tmux can repaint instead. */
 static void
@@ -770,6 +886,9 @@ main(int argc, char** argv)
         g_test_add_data_func("/live-scroll/insert/tools", "\033[13;r\033[13;1H\033[6T\033[r", check_insert_tools);
         g_test_add_data_func("/live-scroll/insert/tools-short", "\033[13;r\033[13;1H\033[2T\033[r", check_insert_tools);
         g_test_add_data_func("/live-scroll/insert/tools-repaint", "", check_insert_tools);
+        g_test_add_func("/live-scroll/insert/overflow", check_insert_overflow);
+        g_test_add_data_func("/live-scroll/first-overflow", GINT_TO_POINTER(TRUE), check_first_overflow);
+        g_test_add_data_func("/live-scroll/repaint-overflow", GINT_TO_POINTER(FALSE), check_first_overflow);
         g_test_add_data_func("/live-scroll/stream/wrap", GINT_TO_POINTER(1), check_stream);
         g_test_add_data_func("/live-scroll/stream/paragraph", GINT_TO_POINTER(2), check_stream);
         g_test_add_data_func("/live-scroll/stream/repaint", GINT_TO_POINTER(-2), check_stream);
