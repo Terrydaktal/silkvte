@@ -634,32 +634,48 @@ redraw_frame(VteTerminal* term, enum Redraw kind, gboolean second)
         vte_terminal_feed(term, frame->str, frame->len);
 }
 
-/* In a partially filled window, tmux may forward the removal, first
- * line and continuation of an already visible paragraph separately. */
+enum Preview { RESTORE_WRAP, REMOVE_WRAP, RESTORE_BOTTOM, REMOVE_BOTTOM, RESTORE_HEADING, EDIT_BOTTOM };
+
+/* tmux may forward the removal, first line and continuation separately.
+ * Exercise the same sequence before and after the footer reaches row 44. */
 static void
 wrapped_preview(gconstpointer data)
 {
+        enum Preview kind = GPOINTER_TO_INT(data);
         VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
         GtkWidget* widget = GTK_WIDGET(term);
         vte_terminal_set_xfce_smooth_scroll_output(term, TRUE, 50, 70, 20);
         GtkWidget* window = show(term);
-        gboolean restore = GPOINTER_TO_INT(data);
-        static const char* const steps[] = {
-                "\033[23;1H\033[J",
-                "\033[23;44r\033[23;1H\033M\033M\033[r\033[23;1H\033[J\033[24;1Hfirst line",
-                "\033[25;44r\033[25;1H\033M\033[r\033[25;1Hsecond line",
-        };
-        static const int prompts[] = {25, 27, 28};
-        vte_terminal_feed(term, "\033[22;1Hhistory\033[24;1Hfirst line\r\nsecond line"
-                          "\033[28;1H> prompt\r\n\r\nstatus\r\ninterrupt\033[28;3H", -1);
+        gboolean restore = kind == RESTORE_WRAP || kind == RESTORE_BOTTOM || kind == RESTORE_HEADING;
+        gboolean heading = kind == RESTORE_HEADING;
+        int prompt = kind == RESTORE_WRAP || kind == REMOVE_WRAP ? 28 : 41;
+        int prompts[] = {prompt - (heading ? 2 : 3), prompt - 1, prompt};
+        g_autofree char* initial = g_strdup_printf("\033[%d;1Hhistory\033[%d;1H%s\r\nsecond line"
+                        "\033[%d;1H> prompt\r\n\r\nstatus\r\ninterrupt\033[%d;3H",
+                        prompt - 6, prompt - 4, heading ? "" : "first line", prompt, prompt);
+        vte_terminal_feed(term, initial, -1);
         pump(80000);
         cairo_surface_t* before = snapshot(widget);
         int height = cairo_image_surface_get_height(before);
         for (int i = restore ? 0 : 1; i < (restore ? 3 : 2); ++i) {
-                g_autofree char* frame = g_strdup_printf("\033[?2026h%s\033[%d;1H> prompt"
+                g_autoptr(GString) frame = g_string_new("\033[?2026h");
+                if (i && restore) {
+                        int row = prompts[i - 1] - 2;
+                        g_string_append_printf(frame, "\033[%d;44r\033[%d;1H", row, row);
+                        for (int j = prompts[i - 1]; j < prompts[i]; ++j)
+                                g_string_append(frame, "\033M");
+                        g_string_append(frame, "\033[r");
+                }
+                g_string_append_printf(frame, "\033[%d;1H\033[J", prompt - 5);
+                if (i && !heading)
+                        g_string_append_printf(frame, "\033[%d;1H%s", prompt - 4,
+                                               kind == EDIT_BOTTOM ? "edited line" : "first line");
+                if (i == 2)
+                        g_string_append_printf(frame, "\033[%d;1Hsecond line", prompt - 3);
+                g_string_append_printf(frame, "\033[%d;1H> prompt"
                         "\r\n\r\nstatus\r\ninterrupt\033[J\033[%d;3H\033[?2026l",
-                        steps[i], prompts[i], prompts[i]);
-                vte_terminal_feed(term, frame, -1);
+                        prompts[i], prompts[i]);
+                vte_terminal_feed(term, frame->str, frame->len);
                 glong x, y;
                 gint64 deadline = g_get_monotonic_time() + G_USEC_PER_SEC;
                 do {
@@ -668,7 +684,7 @@ wrapped_preview(gconstpointer data)
                 } while (y != prompts[i] - 1 && g_get_monotonic_time() < deadline);
                 g_assert_cmpint(y, ==, prompts[i] - 1);
                 cairo_surface_t* now = snapshot(widget);
-                g_assert_cmpint(displacement(before, now, 0, height, 0, 0), ==, 0);
+                g_assert_cmpint(displacement(before, now, 0, height, 0, 0), ==, kind == EDIT_BOTTOM ? -1 : 0);
                 cairo_surface_destroy(now);
         }
         pump(90000);
@@ -815,8 +831,12 @@ main(int argc, char** argv)
         g_test_init(&argc, &argv, NULL);
         if (!gtk_init_check(&argc, &argv))
                 return 77;
-        g_test_add_data_func("/motion/redraw/recommit-wrap", GINT_TO_POINTER(TRUE), wrapped_preview);
-        g_test_add_data_func("/motion/redraw/remove-wrap", GINT_TO_POINTER(FALSE), wrapped_preview);
+        g_test_add_data_func("/motion/redraw/recommit-wrap", GINT_TO_POINTER(RESTORE_WRAP), wrapped_preview);
+        g_test_add_data_func("/motion/redraw/remove-wrap", GINT_TO_POINTER(REMOVE_WRAP), wrapped_preview);
+        g_test_add_data_func("/motion/redraw/recommit-bottom", GINT_TO_POINTER(RESTORE_BOTTOM), wrapped_preview);
+        g_test_add_data_func("/motion/redraw/remove-bottom", GINT_TO_POINTER(REMOVE_BOTTOM), wrapped_preview);
+        g_test_add_data_func("/motion/redraw/recommit-heading", GINT_TO_POINTER(RESTORE_HEADING), wrapped_preview);
+        g_test_add_data_func("/motion/redraw/edit-bottom", GINT_TO_POINTER(EDIT_BOTTOM), wrapped_preview);
         g_test_add_data_func("/motion/redraw/panel-pair", GINT_TO_POINTER(PANEL_PAIR), redraw);
         g_test_add_data_func("/motion/redraw/panel-adjacent", GINT_TO_POINTER(PANEL_ADJACENT), redraw);
         g_test_add_data_func("/motion/redraw/preview-pair", GINT_TO_POINTER(PREVIEW_PAIR), redraw);

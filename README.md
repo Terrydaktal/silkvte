@@ -32,13 +32,16 @@ The demo uses scripted model responses. Codex applies the patch and runs
 the tests and benchmark in a disposable project. The timings measure how
 long Ember takes to format each frame before the terminal draws it.
 
-![Codex patches Ember to colour only the 32 visible lines and compares the benchmark results in tmux.](doc/codex-tmux-1937bf0e.webp)
+![Codex patches Ember to colour only the 32 visible lines and compares the benchmark results in tmux.](doc/codex-tmux-ce4bd1e7.webp)
 
-[Download the Codex comparison (22 seconds, 120 fps)](doc/codex-tmux-9ebae0d3.mp4?raw=true)
+[Download the Codex comparison (22 seconds, 120 fps)](doc/codex-tmux-2b7065b0.mp4?raw=true)
 
-[Compare earlier and updated SilkVTE on the same Codex run (22 seconds, 120 fps)](doc/codex-before-after-8a21b72b.mp4?raw=true).
+[Compare earlier and updated SilkVTE on the same Codex run (22 seconds, 120 fps)](doc/codex-before-after-9c9bcfff.mp4?raw=true).
 Both panes use smooth scrolling. At **7.2 seconds**, watch how far the
 patch jumps on the left while the first few lines enter on the right.
+At **12.75 seconds**, the prompt on the left briefly covers “Ember is
+under budget.” On the right, the prompt stays put and the paragraph
+remains visible.
 
 ### Pi with Qwen4
 

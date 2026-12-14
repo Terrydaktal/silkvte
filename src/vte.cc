@@ -11002,13 +11002,15 @@ Terminal::resolve_output_scroll() noexcept
                 return false;
         auto const prompt_moved_up = cursor >= 0 && prompt_repositioned(before, after, m_row_count, cursor);
         if (prompt_moved_up) {
-                /* A wrapped preview can be restored one line per paint.
-                 * When only its last line is missing, the prompt rises by
-                 * one row and only the farther of its two blank rows covers
-                 * visible text. Keep the original deadline across paints. */
-                auto const removed = m_sync_complete && !before[m_row_count - 1] && cursor >= 2 &&
+                /* The prompt's two blank rows can temporarily cover a
+                 * paragraph as the application restores it line by line.
+                 * At the bottom of the window, hold only a disappearing
+                 * suffix. A scroll or edit above it must proceed immediately. */
+                auto const removed = m_sync_complete && cursor >= 2 &&
                         (before[cursor - 1] || before[cursor - 2]) &&
-                        !after[cursor - 1] && !after[cursor - 2];
+                        !after[cursor - 1] && !after[cursor - 2] &&
+                        (!before[rows - 1] ||
+                         std::equal(before.begin(), before.begin() + cursor - 2, after.begin()));
                 if (defer_live_repaint(removed ? 40 : 60, removed))
                         return false;
         }
