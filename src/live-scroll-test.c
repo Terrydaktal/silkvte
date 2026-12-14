@@ -528,7 +528,7 @@ enum FullScreenUpdate {
         WRAP, EDITED_WRAP, SHORT_TOOL, TWO_LINE_TOOL, SINGLE_RESULT, SHORT_RESULT,
         WRAPPED_TOOL, MIXED_TOOL, REPEATED_TOOL, SPLIT_ANSWER, REWRITE, REPEATED, MERGED,
         MULTI_RESULT, MULTI_INSERT, MULTI_APPEND, PARTIAL_HISTORY, STATUS_DETAIL, STATUS_REPAINT,
-        STATUS_EXPAND, SYNCHRONIZED_TOOL, PREFILL_BATCH
+        STATUS_EXPAND, SYNCHRONIZED_TOOL, PREFILL_BATCH, SPARSE_RESULTS, WRAPPED_ACTIVITY
 };
 
 static gboolean
@@ -599,7 +599,8 @@ multi_result_frame(GString* frame, enum FullScreenUpdate update, int shift)
 static void
 framed_prompt_frame(GString* frame, enum FullScreenUpdate update, int shift)
 {
-        for (int row = 1; row <= 23; row++) {
+        gboolean const wrapped = update == WRAPPED_ACTIVITY && shift;
+        for (int row = 1; row <= 23 - wrapped; row++) {
                 int const line = row + shift;
                 g_string_append_printf(frame, "\033[%d;1H\033[2K", row);
                 if (line == 11)
@@ -617,9 +618,13 @@ framed_prompt_frame(GString* frame, enum FullScreenUpdate update, int shift)
                                 g_string_append_printf(frame, "output %d", line);
                         else if (row == 23)
                                 g_string_append(frame, "Next paragraph");
+                } else if (line % 3 == 2 || row == 23) {
+                        g_string_append_printf(frame, "short result %d", line);
                 }
         }
-        g_string_append_printf(frame, "\033[%d;1H\033[J", 24);
+        g_string_append_printf(frame, "\033[%d;1H\033[J", 24 - wrapped);
+        if (wrapped)
+                g_string_append(frame, "\033[25;1HGenerating");
         g_string_append(frame, "\033[26;1HWorking\033[28;1H" BLUE "--------------"
                                "\033[30;1H" BLUE "--------------\033[31;1Hmodel usage\033[29;1H");
 }
@@ -727,7 +732,7 @@ check_full_screen(gconstpointer data)
                 [SPLIT_ANSWER] = 2, [REWRITE] = 1, [REPEATED] = 3, [MERGED] = 8,
                 [MULTI_RESULT] = 9, [MULTI_INSERT] = 9, [MULTI_APPEND] = 10,
                 [PARTIAL_HISTORY] = 9, [STATUS_DETAIL] = 9, [STATUS_REPAINT] = 9,
-                [STATUS_EXPAND] = 9, [PREFILL_BATCH] = 3
+                [STATUS_EXPAND] = 9, [PREFILL_BATCH] = 3, [SPARSE_RESULTS] = 2, [WRAPPED_ACTIVITY] = 1
         };
         int const rows = displacements[update];
         gint64 const deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
@@ -930,6 +935,8 @@ main(int argc, char** argv)
         g_test_add_data_func("/live-scroll/stream/burst", GINT_TO_POINTER(5), check_stream);
         g_test_add_func("/live-scroll/stream/moving-footer", check_moving_footer);
         g_test_add_data_func("/live-scroll/stream/prefill-batch", GINT_TO_POINTER(PREFILL_BATCH), check_full_screen);
+        g_test_add_data_func("/live-scroll/stream/sparse-results", GINT_TO_POINTER(SPARSE_RESULTS), check_full_screen);
+        g_test_add_data_func("/live-scroll/stream/wrapped-activity", GINT_TO_POINTER(WRAPPED_ACTIVITY), check_full_screen);
         g_test_add_data_func("/live-scroll/full/wrap", GINT_TO_POINTER(WRAP), check_full_screen);
         g_test_add_data_func("/live-scroll/full/edited-wrap", GINT_TO_POINTER(EDITED_WRAP), check_full_screen);
         g_test_add_data_func("/live-scroll/full/short-tool", GINT_TO_POINTER(SHORT_TOOL), check_full_screen);

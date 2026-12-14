@@ -4060,6 +4060,26 @@ struct RepaintScroll {
         int amount{};
 };
 
+/* Only count distinct, nonblank lines that changed screen position inside
+ * a verified overlap. Blank separators alone must never imply a scroll. */
+bool
+has_moving_text(RepaintRows const& before, RepaintRows const& after,
+                int first, int end, int required) noexcept
+{
+        auto anchors = std::array<uint64_t, repaint_min_distinct_rows>{};
+        int distinct = 0;
+        for (int row = first; row < end; ++row) {
+                auto const hash = after[row];
+                if (!hash || hash == before[row] ||
+                    std::find(anchors.begin(), anchors.begin() + distinct, hash) != anchors.begin() + distinct)
+                        continue;
+                anchors[distinct++] = hash;
+                if (distinct == required)
+                        return true;
+        }
+        return false;
+}
+
 /* A mouse-aware application can repaint its entire viewport instead of
  * scrolling it. Match the overlap in the requested direction. The entering
  * strip is part of the movement even if its last row is blank or repeated.
@@ -4101,17 +4121,8 @@ wheel_repaint_scroll(RepaintRows const& before, RepaintRows const& after,
                                 new_rows.begin() + begin))
                         continue;
 
-                auto anchors = std::array<uint64_t, repaint_min_distinct_rows>{};
-                int distinct = 0;
-                for (int row = begin; row <= end; ++row) {
-                        auto const hash = new_rows[row];
-                        if (!hash || hash == old_rows[row] ||
-                            std::find(anchors.begin(), anchors.begin() + distinct, hash) != anchors.begin() + distinct)
-                                continue;
-                        anchors[distinct++] = hash;
-                        if (distinct == required)
-                                return {top, bottom, direction * shift};
-                }
+                if (has_moving_text(old_rows, new_rows, begin, end + 1, required))
+                        return {top, bottom, direction * shift};
         }
         return {};
 }
@@ -4377,6 +4388,29 @@ repaint_scroll(Terminal const& terminal, RepaintRows const& before, RepaintRows 
         return best;
 }
 
+/* Short results with blank lines between them can fail the density test in
+ * repaint_scroll(). With a known transcript boundary, accept a unique small
+ * shift that matches at least three quarters of the overlap from the top.
+ * Only the tail can differ, e.g. a line wrapping as more text arrives. */
+int
+sparse_transcript_shift(RepaintRows const& before, RepaintRows const& after,
+                        int old_bottom, int bottom) noexcept
+{
+        int shift = 0;
+        for (int amount = 1; amount <= std::min(repaint_large_shift, old_bottom); ++amount) {
+                auto const count = std::min(bottom, old_bottom - amount) + 1;
+                auto const mismatch = std::mismatch(after.begin(), after.begin() + count, before.begin() + amount);
+                auto const matched = int(mismatch.first - after.begin());
+                if (matched * 4 < count * 3 ||
+                    !has_moving_text(before, after, 0, matched, repaint_min_distinct_rows))
+                        continue;
+                if (shift)
+                        return 0;
+                shift = amount;
+        }
+        return shift;
+}
+
 /* Pi surrounds its input with matching rules. Above them are one blank,
  * a possibly wrapped activity label and two blanks. When a tool batch is
  * timed, several earlier lines change in the same redraw as the next reply.
@@ -4384,7 +4418,7 @@ repaint_scroll(Terminal const& terminal, RepaintRows const& before, RepaintRows 
  * Use the stable editor and both gaps to locate the actual boundary. */
 RepaintScroll
 framed_prompt_scroll(RepaintRows const& before, RepaintRows const& after,
-                     int rows, int cursor, RepaintScroll move) noexcept
+                     int rows, int cursor, RepaintScroll move, bool pending) noexcept
 {
         if (cursor < 3 || cursor < rows / 2 || cursor + 2 >= rows ||
             !after[cursor - 1] || after[cursor - 1] != after[cursor + 1] ||
@@ -4404,9 +4438,14 @@ framed_prompt_scroll(RepaintRows const& before, RepaintRows const& after,
         if (std::min(old_bottom, bottom) < rows / 2)
                 return move;
 
+        if (!move.amount && !pending)
+                move.amount = sparse_transcript_shift(before, after, old_bottom, bottom);
         if (move.amount > 0 && move.amount <= bottom && move.bottom <= std::max(old_bottom, bottom) &&
             (!move.top || !std::equal(before.begin(), before.begin() + move.top, after.begin()))) {
-                return {0, bottom, move.amount};
+                /* When the activity wraps, the old last line starts inside
+                 * the new gap. Keep it visible as it rises, without ever
+                 * including the activity itself in the moving rectangle. */
+                return {0, std::clamp(old_bottom, bottom, bottom + 2), move.amount};
         }
         return move;
 }
@@ -10841,7 +10880,7 @@ Terminal::resolve_output_scroll() noexcept
                 previous.rect.y == m_border.top && previous.rect.width == m_column_count * m_cell_width;
         auto const previous_bottom = scrolling_up ? previous.rect.height / m_cell_height - 1 : -1;
         auto move = repaint_scroll(*this, before, after, m_row_count, previous_bottom);
-        move = framed_prompt_scroll(before, after, m_row_count, cursor_row, move);
+        move = framed_prompt_scroll(before, after, m_row_count, cursor_row, move, pending.amount != 0);
         /* At the bottom of the screen a streaming preview can be replaced
          * without moving the prompt. The prompt, status and two blank rows
          * give us a boundary even when a wrap changed every preview line. */
