@@ -4360,6 +4360,7 @@ Terminal::process_incoming()
         auto context = ProcessingContext{*this};
 
 #if VTE_GTK == 3
+        m_sync_complete = false;
         if (m_reported_wheel.direction && g_get_monotonic_time() > m_reported_wheel.deadline)
                 m_reported_wheel.direction = 0;
         /* PTY reads can split a single redraw or contain several updates.
@@ -10399,6 +10400,47 @@ Terminal::paint_im_preedit_string()
 
 #if VTE_GTK == 3
 
+/* DEC 2026 controls presentation only. Keep parsing, answering queries and
+ * collecting scroll operations while the child is building the next frame. */
+void
+Terminal::set_synchronized_output(bool enabled) noexcept
+{
+        if (enabled == m_modes_private.CONTOUR_BATCHED_RENDERING())
+                return;
+        if (!enabled) {
+                finish_synchronized_output(true);
+                return;
+        }
+
+        m_modes_private.set_CONTOUR_BATCHED_RENDERING(true);
+        m_sync_complete = false;
+        set_repaint_deadline(0);
+        /* SET is idempotent. A repeated SET must not extend a broken frame. */
+        m_sync_timeout.schedule(250);
+        if (!widget_mapped())
+                return;
+
+        /* The usual path only takes a reference. Retain it even if an erase
+         * or an alternate-screen switch discards the live scroll state. */
+        if (!m_live_scroll_frame && prepare_live_scroll_frame())
+                render_live_scroll_frame();
+        if (m_live_scroll_frame)
+                m_sync_frame = vte::take_freeable(cairo_surface_reference(m_live_scroll_frame.get()));
+}
+
+void
+Terminal::finish_synchronized_output(bool complete) noexcept
+{
+        m_sync_timeout.abort();
+        m_modes_private.set_CONTOUR_BATCHED_RENDERING(false);
+        m_sync_complete = complete;
+        m_sync_frame.reset();
+        /* A paint during a split write may already have consumed the damage
+         * for the first half. Repaint that area even if RESET arrives alone. */
+        if (std::exchange(m_sync_paint_held, false) && widget_mapped())
+                gtk_widget_queue_draw(m_widget);
+}
+
 void
 Terminal::set_xfce_smooth_scroll_output(bool enabled,
                                         unsigned int acceleration_ms,
@@ -10513,6 +10555,8 @@ Terminal::set_repaint_deadline(int64_t deadline) noexcept
 bool
 Terminal::defer_live_repaint(unsigned milliseconds) noexcept
 {
+        if (m_sync_complete)
+                return false;
         auto const now = g_get_monotonic_time();
         if (!m_repaint_deadline)
                 set_repaint_deadline(now + milliseconds * G_TIME_SPAN_MILLISECOND);
@@ -10973,6 +11017,7 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                 }
         }
         set_repaint_deadline(0);
+        m_sync_complete = false;
         m_output_before.reset();
         auto const pending = std::exchange(m_live_scroll_pending, {});
         if (std::exchange(m_live_scroll_pending_invalid, false)) {
@@ -11102,7 +11147,32 @@ Terminal::widget_draw(cairo_t* cr) noexcept
         } while (0);
 #endif /* VTE_DEBUG */
 
-        if (live_scroll_allowed() && _vte_double_equal(m_screen->scroll_delta, m_screen->insert_delta)) {
+        if (m_modes_private.CONTOUR_BATCHED_RENDERING()) {
+                m_sync_paint_held = true;
+                if (!m_sync_frame)
+                        return;
+                auto const op = m_clear_background ? CAIRO_OPERATOR_SOURCE : CAIRO_OPERATOR_OVER;
+                if (m_sync_frame.get() == m_live_scroll_frame.get()) {
+                        /* The previous animation can still run. Do not consume
+                         * its replacement's dirty bit, row hashes or movement. */
+                        auto* clock = gtk_widget_get_frame_clock(m_widget);
+                        auto const now = clock ? gdk_frame_clock_get_frame_time(clock) : g_get_monotonic_time();
+                        m_live_scroll_last_offset = live_scroll_offset(now);
+                        paint_live_scroll_frame(cr, m_live_scroll_last_offset, op);
+                } else {
+                        cairo_set_operator(cr, op);
+                        cairo_set_source_surface(cr, m_sync_frame.get(), 0, 0);
+                        cairo_paint(cr);
+                }
+                return;
+        }
+
+        /* With animation disabled, reuse the previous raster for successive
+         * synchronized frames. Ordinary unsynchronized draws stay direct. */
+        auto const reuse_frame = m_sync_complete && !m_live_scroll_enabled && m_live_scroll_frame &&
+                !m_reported_wheel.direction && !m_live_scroll_animation.outgoing;
+        if ((reuse_frame || live_scroll_allowed()) &&
+            _vte_double_equal(m_screen->scroll_delta, m_screen->insert_delta)) {
                 if (draw_live_scroll(cr))
                         return;
         } else if (m_live_scroll_frame) {
@@ -11995,6 +12065,7 @@ Terminal::reset(bool clear_tabstops,
 
         stop_mouse_scroll_animation(true);
 #if VTE_GTK == 3
+        finish_synchronized_output(false);
         reset_live_scroll();
 #endif
         auto const freezer = vte::glib::FreezeObjectNotify{m_terminal};
@@ -12112,6 +12183,11 @@ Terminal::unset_pty(bool notify_widget)
 
         disconnect_pty_read();
         disconnect_pty_write();
+
+#if VTE_GTK == 3
+        // A replacement child must never inherit an unfinished presentation.
+        finish_synchronized_output(false);
+#endif
 
         /* Clear incoming and outgoing queues */
         m_input_bytes = 0;

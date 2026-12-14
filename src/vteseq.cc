@@ -358,6 +358,11 @@ Terminal::set_mode_private(int mode,
 {
         /* Pre actions */
         switch (mode) {
+        case vte::terminal::modes::Private::eCONTOUR_BATCHED_RENDERING:
+#if VTE_GTK == 3
+                set_synchronized_output(set);
+#endif
+                return;
         default:
                 break;
         }
@@ -4560,6 +4565,9 @@ Terminal::DECRQM_DEC(vte::parser::Sequence const& seq)
         switch (mode) {
         case vte::terminal::modes::Private::eUNKNOWN:      value = 0; break;
         case vte::terminal::modes::Private::eALWAYS_SET:   value = 3; break;
+#if VTE_GTK == 4
+        case vte::terminal::modes::Private::eCONTOUR_BATCHED_RENDERING:
+#endif
         case vte::terminal::modes::Private::eALWAYS_RESET: value = 4; break;
         default: assert(mode >= 0); value = m_modes_private.get(mode) ? 1 : 2; break;
         }

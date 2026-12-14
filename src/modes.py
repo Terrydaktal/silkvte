@@ -1047,7 +1047,7 @@ modes = [
 
     # Contour:
 
-    mode_WHAT('CONTOUR_BATCHED_RENDERING', 2026, default=False),
+    mode_WHAT('CONTOUR_BATCHED_RENDERING', 2026, default=False, flags=Flags.WRITABLE),
 
     # "Unicode Core"
     # https://github.com/contour-terminal/terminal-unicode-core

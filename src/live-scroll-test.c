@@ -106,6 +106,73 @@ check_reverse_index(void)
         gtk_widget_destroy(window);
 }
 
+/* The Xfce extension is exported outside the public VTE headers. */
+void vte_terminal_set_xfce_smooth_scroll_output(VteTerminal*, gboolean, guint, guint, guint);
+
+enum SyncCase { PLAIN, TIMED_OUT, RESET, SCREEN_SWITCH };
+
+static void
+check_sync_output(gconstpointer data)
+{
+        enum SyncCase const test = GPOINTER_TO_INT(data);
+        VteTerminal* terminal = VTE_TERMINAL(vte_terminal_new());
+        if (test == PLAIN)
+                vte_terminal_set_xfce_smooth_scroll_output(terminal, FALSE, 70, 70, 8);
+        GtkWidget* window = make_window(terminal);
+        int const x = 2 * vte_terminal_get_char_width(terminal);
+        gint64 const deadline = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
+        gint64 started = 0;
+        gboolean released = FALSE, finished = FALSE;
+        vte_terminal_feed(terminal, "\033[4;1H" RED, -1);
+        while (g_get_monotonic_time() < deadline) {
+                if (!g_main_context_iteration(NULL, FALSE)) {
+                        g_usleep(1000);
+                        continue;
+                }
+                g_autoptr(GdkPixbuf) strip = pixel_strip(window, x);
+                int const red = marker_y(strip, 0);
+                int const green = marker_y(strip, 1);
+                if (!started) {
+                        if (red < 0)
+                                continue;
+                        started = g_get_monotonic_time();
+                        vte_terminal_feed(terminal, "\033[?2026h", -1);
+                        if (test == SCREEN_SWITCH)
+                                vte_terminal_feed(terminal, "\033[?1049h", -1);
+                        vte_terminal_feed(terminal, "\033[4;1H" GREEN, -1);
+                        continue;
+                }
+                gint64 const elapsed = (g_get_monotonic_time() - started) / G_TIME_SPAN_MILLISECOND;
+                if (green >= 0) {
+                        g_assert_true(released);
+                        g_assert_cmpint(red, ==, -1);
+                        if (test == TIMED_OUT) {
+                                g_assert_cmpint(elapsed, >=, 230);
+                                g_assert_cmpint(elapsed, <, 385);
+                        }
+                        finished = TRUE;
+                        break;
+                }
+                if (!released)
+                        g_assert_cmpint(red, >=, 0);
+                if (!released && elapsed >= 150) {
+                        released = TRUE;
+                        if (test == TIMED_OUT) {
+                                /* Repeating SET must not restart the deadline. */
+                                vte_terminal_feed(terminal, "\033[?2026h", -1);
+                        } else if (test == RESET) {
+                                vte_terminal_reset(terminal, TRUE, TRUE);
+                                vte_terminal_feed(terminal, "\033[4;1H" GREEN, -1);
+                        } else {
+                                vte_terminal_feed(terminal, "\033[?2026l", -1);
+                        }
+                }
+                gtk_widget_queue_draw(GTK_WIDGET(terminal));
+        }
+        g_assert_true(finished);
+        gtk_widget_destroy(window);
+}
+
 int
 main(int argc, char** argv)
 {
@@ -113,5 +180,9 @@ main(int argc, char** argv)
         if (!gtk_init_check(&argc, &argv))
                 return 77;
         g_test_add_func("/live-scroll/reverse-index", check_reverse_index);
+        g_test_add_data_func("/live-scroll/sync/no-animation", GINT_TO_POINTER(PLAIN), check_sync_output);
+        g_test_add_data_func("/live-scroll/sync/timeout", GINT_TO_POINTER(TIMED_OUT), check_sync_output);
+        g_test_add_data_func("/live-scroll/sync/reset", GINT_TO_POINTER(RESET), check_sync_output);
+        g_test_add_data_func("/live-scroll/sync/screen-switch", GINT_TO_POINTER(SCREEN_SWITCH), check_sync_output);
         return g_test_run();
 }

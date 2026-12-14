@@ -783,6 +783,13 @@ public:
         unsigned int m_live_scroll_deceleration_ms{70};
         unsigned int m_live_scroll_backlog_rows{8};
         std::optional<RepaintRows> m_output_before{};
+        vte::glib::Timer m_sync_timeout{[this] {
+                finish_synchronized_output(false);
+                return false;
+        }, "[vte] synchronized output timeout"};
+        vte::Freeable<cairo_surface_t> m_sync_frame{};
+        bool m_sync_paint_held{};
+        bool m_sync_complete{};
         int64_t m_repaint_deadline{};
         unsigned int m_live_scroll_tick{};
         int m_live_scroll_last_offset{};
@@ -1210,6 +1217,8 @@ public:
 
         void draw(cairo_region_t const* region) noexcept;
 #if VTE_GTK == 3
+        void set_synchronized_output(bool enabled) noexcept;
+        void finish_synchronized_output(bool complete) noexcept;
         bool live_scroll_allowed() const noexcept;
         void note_reported_wheel(int direction, unsigned reports) noexcept;
         bool wait_for_repaint(int boundary, int amount) noexcept;
