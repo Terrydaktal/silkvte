@@ -634,6 +634,51 @@ redraw_frame(VteTerminal* term, enum Redraw kind, gboolean second)
         vte_terminal_feed(term, frame->str, frame->len);
 }
 
+/* In a partially filled window, tmux may forward the removal, first
+ * line and continuation of an already visible paragraph separately. */
+static void
+wrapped_preview(gconstpointer data)
+{
+        VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
+        GtkWidget* widget = GTK_WIDGET(term);
+        vte_terminal_set_xfce_smooth_scroll_output(term, TRUE, 50, 70, 20);
+        GtkWidget* window = show(term);
+        gboolean restore = GPOINTER_TO_INT(data);
+        static const char* const steps[] = {
+                "\033[23;1H\033[J",
+                "\033[23;44r\033[23;1H\033M\033M\033[r\033[23;1H\033[J\033[24;1Hfirst line",
+                "\033[25;44r\033[25;1H\033M\033[r\033[25;1Hsecond line",
+        };
+        static const int prompts[] = {25, 27, 28};
+        vte_terminal_feed(term, "\033[22;1Hhistory\033[24;1Hfirst line\r\nsecond line"
+                          "\033[28;1H> prompt\r\n\r\nstatus\r\ninterrupt\033[28;3H", -1);
+        pump(80000);
+        cairo_surface_t* before = snapshot(widget);
+        int height = cairo_image_surface_get_height(before);
+        for (int i = restore ? 0 : 1; i < (restore ? 3 : 2); ++i) {
+                g_autofree char* frame = g_strdup_printf("\033[?2026h%s\033[%d;1H> prompt"
+                        "\r\n\r\nstatus\r\ninterrupt\033[J\033[%d;3H\033[?2026l",
+                        steps[i], prompts[i], prompts[i]);
+                vte_terminal_feed(term, frame, -1);
+                glong x, y;
+                gint64 deadline = g_get_monotonic_time() + G_USEC_PER_SEC;
+                do {
+                        g_main_context_iteration(NULL, FALSE);
+                        vte_terminal_get_cursor_position(term, &x, &y);
+                } while (y != prompts[i] - 1 && g_get_monotonic_time() < deadline);
+                g_assert_cmpint(y, ==, prompts[i] - 1);
+                cairo_surface_t* now = snapshot(widget);
+                g_assert_cmpint(displacement(before, now, 0, height, 0, 0), ==, 0);
+                cairo_surface_destroy(now);
+        }
+        pump(90000);
+        cairo_surface_t* settled = snapshot(widget);
+        g_assert_cmpint(displacement(before, settled, 0, height, 0, 0), ==, restore ? 0 : -1);
+        cairo_surface_destroy(settled);
+        cairo_surface_destroy(before);
+        gtk_widget_destroy(window);
+}
+
 static void
 redraw(gconstpointer data)
 {
@@ -770,6 +815,8 @@ main(int argc, char** argv)
         g_test_init(&argc, &argv, NULL);
         if (!gtk_init_check(&argc, &argv))
                 return 77;
+        g_test_add_data_func("/motion/redraw/recommit-wrap", GINT_TO_POINTER(TRUE), wrapped_preview);
+        g_test_add_data_func("/motion/redraw/remove-wrap", GINT_TO_POINTER(FALSE), wrapped_preview);
         g_test_add_data_func("/motion/redraw/panel-pair", GINT_TO_POINTER(PANEL_PAIR), redraw);
         g_test_add_data_func("/motion/redraw/panel-adjacent", GINT_TO_POINTER(PANEL_ADJACENT), redraw);
         g_test_add_data_func("/motion/redraw/preview-pair", GINT_TO_POINTER(PREVIEW_PAIR), redraw);
