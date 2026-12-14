@@ -4177,6 +4177,32 @@ fixed_footer(RepaintRows const& before, RepaintRows const& after, int rows, int 
         return false;
 }
 
+/* A choice panel can hide the cursor or put it on a blank row. An
+ * unchanged command above the panel still belongs to the transcript.
+ * Require matching list headings to distinguish the command from a
+ * stationary panel title. Wrapped bodies can have different indents. */
+int
+panel_activity(Terminal const& terminal, RepaintRows const& before, RepaintRows const& after,
+               int rows, RepaintScroll move) noexcept
+{
+        if (move.amount <= 0 || move.top || move.bottom < move.amount)
+                return -1;
+        auto const first = move.bottom + (before[move.bottom] ? 2 : 1);
+        if (first + 4 >= rows || before[first - 1] || !before[first] ||
+            after[first - move.amount - 1] || !after[first - move.amount])
+                return -1;
+
+        auto end = first;
+        while (end < rows && before[end])
+                ++end;
+        if (end + 3 >= rows || after[end] || !after[end - 1] ||
+            !before[end + 1] || !after[end + 1] || before[end + 2] || after[end + 2] ||
+            !fixed_footer(before, after, rows, end + 1) ||
+            !matching_list_blocks(terminal, first - move.amount, first, true))
+                return -1;
+        return end + 1;
+}
+
 /* A status block above a bottom-anchored prompt can gain or lose detail
  * lines. Locate the separator from the bottom of the final grid, even if
  * the user is typing, the usage text changes or the cursor is hidden. */
@@ -10983,7 +11009,9 @@ Terminal::resolve_output_scroll() noexcept
                 after[cursor] && !after[cursor - 1] && !after[cursor - 2];
         auto const fixed_prompt = prompt && before[cursor] == after[cursor] &&
                 fixed_footer(before, after, m_row_count, cursor - 1);
-        auto const activity = activity_start(before, after, m_row_count, cursor_row, move.amount);
+        auto activity = activity_start(before, after, m_row_count, cursor_row, move.amount);
+        if (activity < 0)
+                activity = panel_activity(*this, before, after, m_row_count, move);
         auto const fixed_activity = activity >= 0;
         auto const raised_prompt = prompt && !before[tail] && before[cursor + 1] == after[cursor] &&
                 matches_insert_shift(after, before, m_row_count, cursor, 1);

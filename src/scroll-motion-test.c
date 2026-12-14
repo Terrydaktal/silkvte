@@ -497,12 +497,91 @@ viewer_scroll(gconstpointer data)
         gtk_widget_destroy(window);
 }
 
+#define PANEL "\033[30;1HWorking\033[32;1HQueued inputs\033[34;1HChoose a schedule" \
+              "\033[36;1H1. Daily\033[38;1H2. Weekly\033[40;1H3. Never\033[43;1HSubmit\033[44;1H"
+
+enum Redraw { PANEL_PAIR, PANEL_ADJACENT };
+
+static const int redraw_rows[] = {
+        [PANEL_PAIR] = 3, [PANEL_ADJACENT] = 2
+};
+
+static void
+redraw_frame(VteTerminal* term, enum Redraw kind, gboolean second)
+{
+        int shift = second ? redraw_rows[kind] : 0;
+        g_autoptr(GString) frame = g_string_new("\033[?2026h\033[?25l");
+        g_string_append(frame, "\033[H\033[J");
+        int history = 23;
+        for (int r = 1; r <= history - shift; ++r)
+                g_string_append_printf(frame, "\033[%d;1H%s %d", r, second && !shift ? "diff" : "history", r + shift);
+        if (shift)
+                g_string_append_printf(frame, "\033[%d;1H• Explored\r\n  └ Search in README", 25 - shift);
+        g_string_append(frame, "\033[25;1H• Ran ps\r\n    │ head\r\n    └ PID\r\n      123" PANEL);
+        g_string_append(frame, "\033[?2026l");
+        vte_terminal_feed(term, frame->str, frame->len);
+}
+
+static void
+redraw(gconstpointer data)
+{
+        enum Redraw kind = GPOINTER_TO_INT(data);
+        VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
+        GtkWidget* widget = GTK_WIDGET(term);
+        vte_terminal_set_xfce_smooth_scroll_output(term, TRUE, 50, 70, 20);
+        GtkWidget* window = show(term);
+        GtkBorder pad;
+        gtk_style_context_get_padding(gtk_widget_get_style_context(widget), GTK_STATE_FLAG_NORMAL, &pad);
+        int scale = gtk_widget_get_scale_factor(widget);
+        int h = scale * vte_terminal_get_char_height(term), top = scale * pad.top;
+        int bottom = 29;
+        int distance = redraw_rows[kind] * h;
+        redraw_frame(term, kind, FALSE);
+        pump(80000);
+        presentation = g_get_monotonic_time();
+        cairo_surface_t* before = snapshot(widget);
+        redraw_frame(term, kind, TRUE);
+        pump(80000);
+        int last = 0;
+        gboolean intermediate = FALSE;
+        for (int tick = 0; tick <= 180; ++tick) {
+                if (tick)
+                        presentation += 8333;
+                cairo_surface_t* now = snapshot(widget);
+                /* The whole panel, including all separator rows, stays put. */
+                g_assert_cmpint(displacement(before, now, top + bottom * h, (44 - bottom) * h, 0, 0), ==, 0);
+                int travel = displacement(before, now, top + distance, 18 * h, last, distance);
+                g_assert_cmpint(travel, >=, last);
+                int left = distance - travel;
+                if (left > 0 && left < h) {
+                        /* The second heading moves with history even
+                         * when its text did not change. */
+                        int y = top + 24 * h;
+                        g_assert_cmpint(memcmp(scanline(before, y), scanline(now, y + left),
+                                               h * cairo_image_surface_get_stride(now)), ==, 0);
+                        intermediate = TRUE;
+                }
+                last = travel;
+                cairo_surface_destroy(now);
+                if (tick > 1 && last == distance)
+                        break;
+        }
+        g_assert_cmpint(last, ==, distance);
+        if (distance)
+                g_assert_true(intermediate);
+        cairo_surface_destroy(before);
+        presentation = 0;
+        gtk_widget_destroy(window);
+}
+
 int
 main(int argc, char** argv)
 {
         g_test_init(&argc, &argv, NULL);
         if (!gtk_init_check(&argc, &argv))
                 return 77;
+        g_test_add_data_func("/motion/redraw/panel-pair", GINT_TO_POINTER(PANEL_PAIR), redraw);
+        g_test_add_data_func("/motion/redraw/panel-adjacent", GINT_TO_POINTER(PANEL_ADJACENT), redraw);
         static const Replay cases[] = {
                 {"pi.txt", 3, 33, 120, 50, 70, 20},
                 {"codex.txt", 6, 31, 180, 50, 70, 20},
