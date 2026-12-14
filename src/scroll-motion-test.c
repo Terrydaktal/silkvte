@@ -192,12 +192,17 @@ replay(gconstpointer data)
         gtk_widget_destroy(window);
 }
 
-/* Unlike one large redraw, sustained one-row updates must not build an
+typedef struct {
+        int lag, step;
+} Stream;
+
+/* Unlike one large redraw, sustained small updates must not build an
  * unbounded backlog. Compare against the original page during every update. */
 static void
 continuous(gconstpointer data)
 {
-        int lag = GPOINTER_TO_INT(data);
+        const Stream* stream = data;
+        int lag = stream->lag;
         VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
         GtkWidget* widget = GTK_WIDGET(term);
         vte_terminal_set_xfce_smooth_scroll_output(term, TRUE, 50, 70, lag);
@@ -213,7 +218,7 @@ continuous(gconstpointer data)
         presentation = g_get_monotonic_time();
         cairo_surface_t* before = snapshot(widget);
         int last = 0;
-        for (int i = 1; i <= 13; ++i) {
+        for (int i = stream->step; i <= 14; i += stream->step) {
                 presentation += 8333;
                 g_autofree char* frame = viewer_frame(i, FALSE);
                 vte_terminal_feed(term, frame, -1);
@@ -226,7 +231,7 @@ continuous(gconstpointer data)
         }
         presentation += 2000000;
         cairo_surface_t* final = snapshot(widget);
-        g_assert_cmpint(displacement(before, final, y, 26 * h, last, 13 * h), ==, 13 * h);
+        g_assert_cmpint(displacement(before, final, y, 26 * h, last, 14 * h), ==, 14 * h);
         cairo_surface_destroy(final);
         cairo_surface_destroy(before);
         presentation = 0;
@@ -497,6 +502,44 @@ viewer_scroll(gconstpointer data)
         gtk_widget_destroy(window);
 }
 
+/* A second result can arrive before the first has travelled even one row.
+ * The unchanged stripe must cross each join without dropping any rows. */
+static void
+output_burst(gconstpointer data)
+{
+        VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
+        GtkWidget* widget = GTK_WIDGET(term);
+        vte_terminal_set_xfce_smooth_scroll_output(term, TRUE, 50, 70, 20);
+        GtkWidget* window = show(term);
+        GtkBorder pad;
+        gtk_style_context_get_padding(gtk_widget_get_style_context(widget), GTK_STATE_FLAG_NORMAL, &pad);
+        int scale = gtk_widget_get_scale_factor(widget);
+        int h = scale * vte_terminal_get_char_height(term);
+        int x = scale * (pad.left + 60 * vte_terminal_get_char_width(term));
+        int first = 10, last = first * h;
+        gint64 start = g_get_monotonic_time();
+        for (int tick = -1; tick <= 240; ++tick) {
+                presentation = start + tick * G_USEC_PER_SEC / 120;
+                if (tick == -1 || tick == 0 || tick == 2 || tick == 4) {
+                        if (tick >= 0)
+                                first += tick == 4 ? GPOINTER_TO_INT(data) : 15;
+                        g_autofree char* frame = viewer_frame(first, TRUE);
+                        vte_terminal_feed(term, frame, -1);
+                        pump(60000);
+                }
+                int pos = viewer_position(widget, h, x, pad.top * scale);
+                g_assert_cmpint(pos, >=, last);
+                g_assert_cmpint(pos - last, <, 3 * h);
+                g_assert_cmpint(pos, <=, first * h);
+                last = pos;
+                if (tick > 4 && pos == first * h)
+                        break;
+        }
+        g_assert_cmpint(last, ==, first * h);
+        presentation = 0;
+        gtk_widget_destroy(window);
+}
+
 #define FOOTER "\033[40;1HWorking\033[43;1H> prompt\033[44;1Hmodel usage\033[43;3H"
 #define PANEL "\033[30;1HWorking\033[32;1HQueued inputs\033[34;1HChoose a schedule" \
               "\033[36;1H1. Daily\033[38;1H2. Weekly\033[40;1H3. Never\033[43;1HSubmit\033[44;1H"
@@ -626,6 +669,8 @@ main(int argc, char** argv)
         g_test_add_data_func("/motion/redraw/clear-panel", GINT_TO_POINTER(CLEAR_PANEL), redraw);
         g_test_add_data_func("/motion/redraw/insert-tail", GINT_TO_POINTER(INSERT_TAIL), redraw);
         g_test_add_data_func("/motion/redraw/insert-screen", GINT_TO_POINTER(INSERT_SCREEN), redraw);
+        g_test_add_data_func("/motion/redraw/burst-tail", GINT_TO_POINTER(1), output_burst);
+        g_test_add_data_func("/motion/redraw/burst-screen", GINT_TO_POINTER(15), output_burst);
         static const Replay cases[] = {
                 {"pi.txt", 3, 33, 120, 50, 70, 20},
                 {"codex.txt", 6, 31, 180, 50, 70, 20},
@@ -641,8 +686,10 @@ main(int argc, char** argv)
                         c->file ? c->file : "pi-opsec-viewer", c->hz, c->lag);
                 g_test_add_data_func(name, c, replay);
         }
-        g_test_add_data_func("/motion/stream/lag-one", GINT_TO_POINTER(1), continuous);
-        g_test_add_data_func("/motion/stream/lag-five", GINT_TO_POINTER(5), continuous);
+        static const Stream one = {1, 1}, five = {5, 1}, pairs = {5, 2};
+        g_test_add_data_func("/motion/stream/lag-one", &one, continuous);
+        g_test_add_data_func("/motion/stream/lag-five", &five, continuous);
+        g_test_add_data_func("/motion/stream/lag-pairs", &pairs, continuous);
         g_test_add_data_func("/motion/gesture/min", GINT_TO_POINTER(20), gesture);
         g_test_add_data_func("/motion/gesture/implicit-stop", GINT_TO_POINTER(200), gesture);
         g_test_add_data_func("/motion/gesture/max", GINT_TO_POINTER(300), gesture);

@@ -11936,10 +11936,15 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                  * from the old image instead of skipping its first rows. */
                 auto const backlog = live_scroll_backlog_pixels();
                 auto const layout_change = fill || (pending.redraw && std::abs(pixels) > backlog);
-                /* Retain up to one extra screen only when a wheel burst
-                 * overtakes the animation. Dropping the excess here jumps
-                 * straight past rows before the new speed takes effect. */
-                auto const limit = pending.wheel ? 2 * viewport_limit :
+                /* Two large redraws can each fit the lag budget while
+                 * their combined travel does not. Retain the unseen rows
+                 * as for a wheel burst. Return to the configured limit as
+                 * soon as the burst drains, including a final short append. */
+                auto const burst = pending.redraw && !fill && offset > 0 && pending.amount > 0 &&
+                        (pending.amount >= repaint_large_shift || previous.strip_offset > backlog) &&
+                        total_offset > backlog;
+                auto const retain_extra = pending.wheel || burst;
+                auto const limit = retain_extra ? 2 * viewport_limit :
                         layout_change ? viewport_limit : std::min(viewport_limit, backlog);
                 auto const initial_offset = std::clamp(total_offset, -limit, limit);
                 auto const skipped = total_offset - initial_offset;
@@ -11959,7 +11964,7 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                                 auto strip_cr = vte::take_freeable(cairo_create(surface));
                                 cairo_translate(strip_cr.get(), -rect.x, -y - crop);
                                 paint_live_scroll_frame(strip_cr.get(), handoff ? -source_offset : source_offset,
-                                                        CAIRO_OPERATOR_SOURCE, pending.wheel ? height : 0, highlight);
+                                                        CAIRO_OPERATOR_SOURCE, retain_extra ? height : 0, highlight);
                         };
                         retain(strip.get(), false);
                         if (pending.wheel && drag) {
