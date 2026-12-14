@@ -4377,6 +4377,40 @@ repaint_scroll(Terminal const& terminal, RepaintRows const& before, RepaintRows 
         return best;
 }
 
+/* Pi surrounds its input with matching rules. Above them are one blank,
+ * a possibly wrapped activity label and two blanks. When a tool batch is
+ * timed, several earlier lines change in the same redraw as the next reply.
+ * The longest text match can then start or end inside the scrolling page.
+ * Use the stable editor and both gaps to locate the actual boundary. */
+RepaintScroll
+framed_prompt_scroll(RepaintRows const& before, RepaintRows const& after,
+                     int rows, int cursor, RepaintScroll move) noexcept
+{
+        if (cursor < 3 || cursor < rows / 2 || cursor + 2 >= rows ||
+            !after[cursor - 1] || after[cursor - 1] != after[cursor + 1] ||
+            before[cursor - 1] != after[cursor - 1] || before[cursor + 1] != after[cursor + 1])
+                return move;
+
+        auto const transcript_bottom = [cursor](RepaintRows const& frame) {
+                auto first = cursor - 3;
+                if (frame[cursor - 2] || !frame[first])
+                        return -1;
+                while (first && frame[first - 1])
+                        --first;
+                return first >= 3 && !frame[first - 2] && frame[first - 3] ? first - 3 : -1;
+        };
+        auto const old_bottom = transcript_bottom(before);
+        auto const bottom = transcript_bottom(after);
+        if (std::min(old_bottom, bottom) < rows / 2)
+                return move;
+
+        if (move.amount > 0 && move.amount <= bottom && move.bottom <= std::max(old_bottom, bottom) &&
+            (!move.top || !std::equal(before.begin(), before.begin() + move.top, after.begin()))) {
+                return {0, bottom, move.amount};
+        }
+        return move;
+}
+
 /* Allow a changing spinner or shortcut, but require two distinct text rows
  * (usually the prompt and status) to confirm a downward displacement. */
 bool
@@ -10807,6 +10841,7 @@ Terminal::resolve_output_scroll() noexcept
                 previous.rect.y == m_border.top && previous.rect.width == m_column_count * m_cell_width;
         auto const previous_bottom = scrolling_up ? previous.rect.height / m_cell_height - 1 : -1;
         auto move = repaint_scroll(*this, before, after, m_row_count, previous_bottom);
+        move = framed_prompt_scroll(before, after, m_row_count, cursor_row, move);
         /* At the bottom of the screen a streaming preview can be replaced
          * without moving the prompt. The prompt, status and two blank rows
          * give us a boundary even when a wrap changed every preview line. */

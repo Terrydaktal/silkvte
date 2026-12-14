@@ -528,7 +528,7 @@ enum FullScreenUpdate {
         WRAP, EDITED_WRAP, SHORT_TOOL, TWO_LINE_TOOL, SINGLE_RESULT, SHORT_RESULT,
         WRAPPED_TOOL, MIXED_TOOL, REPEATED_TOOL, SPLIT_ANSWER, REWRITE, REPEATED, MERGED,
         MULTI_RESULT, MULTI_INSERT, MULTI_APPEND, PARTIAL_HISTORY, STATUS_DETAIL, STATUS_REPAINT,
-        STATUS_EXPAND, SYNCHRONIZED_TOOL
+        STATUS_EXPAND, SYNCHRONIZED_TOOL, PREFILL_BATCH
 };
 
 static gboolean
@@ -594,10 +594,45 @@ multi_result_frame(GString* frame, enum FullScreenUpdate update, int shift)
         g_string_append(frame, "\033[?25h\033[31;4H");
 }
 
+/* Pi in tmux repaints the whole pane. Two rules surround the input row.
+ * The activity label above it can wrap, while the prompt stays put. */
+static void
+framed_prompt_frame(GString* frame, enum FullScreenUpdate update, int shift)
+{
+        for (int row = 1; row <= 23; row++) {
+                int const line = row + shift;
+                g_string_append_printf(frame, "\033[%d;1H\033[2K", row);
+                if (line == 11)
+                        g_string_append(frame, GREEN);
+                if (line == 23)
+                        g_string_append(frame, RED);
+                if (update == PREFILL_BATCH) {
+                        /* The first reasoning line arrives in the same redraw
+                         * that amends the earlier result and the batch total. */
+                        if (line == 6 || line == 21)
+                                g_string_append_printf(frame, "Tool Result %dms%s", line, shift ? "  1895 tok" : "");
+                        else if (line == 23)
+                                g_string_append(frame, shift ? "Tool Batch 5496 tok in 697ms" : "Tool Batch");
+                        else if (line < 20)
+                                g_string_append_printf(frame, "output %d", line);
+                        else if (row == 23)
+                                g_string_append(frame, "Next paragraph");
+                }
+        }
+        g_string_append_printf(frame, "\033[%d;1H\033[J", 24);
+        g_string_append(frame, "\033[26;1HWorking\033[28;1H" BLUE "--------------"
+                               "\033[30;1H" BLUE "--------------\033[31;1Hmodel usage\033[29;1H");
+}
+
 static void
 full_screen_frame(VteTerminal* terminal, enum FullScreenUpdate update, int shift)
 {
         g_autoptr(GString) frame = g_string_new("\033[?25l");
+        if (update >= PREFILL_BATCH) {
+                framed_prompt_frame(frame, update, shift);
+                vte_terminal_feed(terminal, frame->str, frame->len);
+                return;
+        }
         if (update >= MULTI_RESULT) {
                 multi_result_frame(frame, update, shift);
                 vte_terminal_feed(terminal, frame->str, frame->len);
@@ -692,7 +727,7 @@ check_full_screen(gconstpointer data)
                 [SPLIT_ANSWER] = 2, [REWRITE] = 1, [REPEATED] = 3, [MERGED] = 8,
                 [MULTI_RESULT] = 9, [MULTI_INSERT] = 9, [MULTI_APPEND] = 10,
                 [PARTIAL_HISTORY] = 9, [STATUS_DETAIL] = 9, [STATUS_REPAINT] = 9,
-                [STATUS_EXPAND] = 9
+                [STATUS_EXPAND] = 9, [PREFILL_BATCH] = 3
         };
         int const rows = displacements[update];
         gint64 const deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
@@ -894,6 +929,7 @@ main(int argc, char** argv)
         g_test_add_data_func("/live-scroll/stream/repaint", GINT_TO_POINTER(-2), check_stream);
         g_test_add_data_func("/live-scroll/stream/burst", GINT_TO_POINTER(5), check_stream);
         g_test_add_func("/live-scroll/stream/moving-footer", check_moving_footer);
+        g_test_add_data_func("/live-scroll/stream/prefill-batch", GINT_TO_POINTER(PREFILL_BATCH), check_full_screen);
         g_test_add_data_func("/live-scroll/full/wrap", GINT_TO_POINTER(WRAP), check_full_screen);
         g_test_add_data_func("/live-scroll/full/edited-wrap", GINT_TO_POINTER(EDITED_WRAP), check_full_screen);
         g_test_add_data_func("/live-scroll/full/short-tool", GINT_TO_POINTER(SHORT_TOOL), check_full_screen);
