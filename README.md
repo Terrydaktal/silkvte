@@ -1,93 +1,332 @@
-Virtual TErminal
-================
+# SilkVTE — Pixel-smooth scrolling for xfce4-terminal
 
-VTE provides a virtual terminal widget for GTK applications.
+I wanted xfce4-terminal to scroll as smoothly as a web browser. The text
+should move without jumping a whole line at a time, whether I’m scrolling
+through history or watching a response being generated.
 
-CI status
----------
+[GNOME VTE](https://gitlab.gnome.org/GNOME/vte) draws the text in Xfce
+Terminal. I forked [VTE 0.84.1](https://gitlab.gnome.org/GNOME/vte/-/tree/0.84.1)
+so the renderer could move text in pixel increments between rows. My
+[xfce4-terminal fork](https://github.com/Terrydaktal/xfce4-terminal)
+bundles SilkVTE and lets you tune live output separately from mouse wheel
+and touchpad scrolling.
 
-[![pipeline status](https://gitlab.gnome.org/GNOME/vte/badges/master/pipeline.svg)](https://gitlab.gnome.org/GNOME/vte/-/commits/master)
+[Try the live demo](#try-it-without-installing) · [Arch Linux](#arch-linux) · [Use it in Xfce Terminal](#use-it-in-xfce-terminal) · [How it works](#how-it-works) · [Report an issue](https://github.com/Terrydaktal/silkvte/issues)
 
-[![coverage report](https://gitlab.gnome.org/GNOME/vte/badges/master/coverage.svg)](https://gitlab.gnome.org/GNOME/vte/-/commits/master)
+With the [build dependencies](#try-it-without-installing) installed, run
+`./run-demo` from this repository to compare both modes on your own display.
 
-Releases
---------
+## Side-by-side comparisons
 
-[![Latest Release](https://gitlab.gnome.org/GNOME/vte/-/badges/release.svg)](https://gitlab.gnome.org/GNOME/vte/-/releases)
+The left pane scrolls in whole rows. The right pane uses SilkVTE’s smooth
+scrolling. Both run the same build. For each agent, the two panes replay
+the same recorded session on a shared clock. The previews run at up to
+90 fps. The full videos are 120 fps.
 
-Tarballs for newer releases are available from the
-[package registry](https://gitlab.gnome.org/GNOME/vte/-/packages)
-and new and old release are also available on
-[download.gnome.org](https://download.gnome.org/sources/vte/).
+### Codex in tmux
 
-Source code
------------
+Codex investigates why Ember, a Python log viewer, freezes when scrolling
+through 50,000 lines. Watch the patch move into history as the tests and
+before-and-after timings appear. The benchmark measures Ember’s rendering
+time. Both panes show the same results.
 
-To get the source code, use
+The demo uses scripted model responses. Codex applies the patch and runs
+the tests and benchmark in a disposable project.
+
+![Codex patches Ember to colour only the 32 visible lines and compares the benchmark results in tmux.](doc/codex-tmux-284fd979.webp)
+
+[Download the Codex comparison (24 seconds, 120 fps)](doc/codex-tmux-6d774da2.mp4?raw=true)
+
+### Pi with Qwen4
+
+Pi uses Qwen4 35B A3B at `xhigh` to turn audio samples into terminal
+waveforms. The preview loops through the full 16-second session, from the
+opening prompt to the three waveforms. Follow the first line of `wave.mjs`
+as Pi writes the rest of the function above the status bar.
+
+![Pi streams a JavaScript waveform function, runs the tests and prints the waveforms in both panes.](doc/pi-qwen4-c28e5db3.webp)
+
+[Download the Pi comparison (16 seconds, 120 fps)](doc/pi-qwen4-9ab18c59.mp4?raw=true)
+
+### Mouse wheel scrolling through Codex history
+
+Watch the wheel counter above the panes. The first few notches are spaced
+apart, followed by faster bursts. Each pane receives 96 notches up and 96
+back down. For this comparison both use five rows per notch, so they cover
+**480 rows in each direction** and finish on the same line.
+
+![Two panes scroll through a Codex session one wheel notch at a time, then in bursts, before returning to the starting line.](doc/codex-wheel-7ec47ef2.webp)
+
+[Download the wheel comparison (30 seconds, 120 fps)](doc/codex-wheel-203dea2c.mp4?raw=true)
+
+## Try it without installing
+
+From a desktop terminal, run the following commands. If you already extracted
+a SilkVTE source archive, run `./run-demo` inside it. The first run builds a
+GTK 3 demo in `build-comparison/`. Later runs reuse the build directory.
+Your system VTE and existing terminals stay unchanged.
+
+```sh
+git clone --depth 1 https://github.com/Terrydaktal/silkvte.git &&
+  cd silkvte &&
+  ./run-demo
 ```
-$ git clone https://gitlab.gnome.org/GNOME/vte
+
+The two panes receive the same simulated gallery build, including bursts of
+output. Scroll over either pane to pause the stream and move both views.
+**Resume** returns to live output. **Replay** starts the demonstration again.
+Both panes move the same distance per wheel notch. The demo generates
+sample text inside the widgets without running a shell.
+
+<details>
+<summary><strong>Build dependencies for Linux</strong></summary>
+
+Use Git, Meson 1.3.2 or newer, Ninja, pkg-config, Python 3.7 or newer, gettext
+and a GNU C11/C++23 toolchain. Install the development packages for
+GTK 3.24, GLib/GIO 2.72 or newer, Cairo, Pango, PCRE2 (8-bit), LZ4, FriBidi,
+GnuTLS, ICU and libsystemd. On systems without libsystemd, add
+`-D_systemd=false` to the setup command.
+
+Meson can fetch fmt, simdutf and fast_float if suitable system versions are
+unavailable. The first build may need network access. See
+[`meson.build`](meson.build) for version checks and
+[`meson_options.txt`](meson_options.txt) for optional dependencies.
+
+</details>
+
+### Open a shell or run the test suite
+
+To build the upstream sample application and tests as well, run the
+following commands from the SilkVTE directory.
+
+```sh
+meson setup build-demo -Dgtk4=false -Dgir=false -Dvapi=false -Dglade=false &&
+  meson compile -C build-demo
 ```
 
-Installation
-------------
+Run this in a graphical session. Once the counter reaches 160, use the wheel
+or touchpad to scroll back through the events.
 
-```
-$ git clone https://gitlab.gnome.org/GNOME/vte  # Get the source code of VTE
-$ cd vte                                        # Change to the toplevel directory
-$ meson _build                                  # Run the configure script
-$ ninja -C _build                               # Build VTE
-[ Optional ]
-$ ninja -C _build install                       # Install VTE to default `/usr/local`
+```sh
+env VTE_SMOOTH_SCROLL=1 VTE_SMOOTH_SCROLL_WHEEL=1 \
+  ./build-demo/src/app/vte-2.91 --no-load-config --no-kinetic-scrolling --keep -- \
+  sh -c 'for n in $(seq 1 160); do printf "Event %03d\n" "$n"; sleep 0.06; done'
 ```
 
-* By default, VTE will install under `/usr/local`. You can customize the
-prefix directory by `--prefix` option, e.g. If you want to install VTE under
-`~/foobar`, you should run `meson _build --prefix=~/foobar`. If you already
-run the configure script before, you should also pass `--reconfigure` option to it.
+To compare the two modes, repeat the command with `VTE_SMOOTH_SCROLL=0`.
+To open an interactive shell with both animations enabled, run
 
-* You may need to execute `ninja -C _build install` as root
-(i.e. `sudo ninja -C _build install`) if installing to system directories.
-
-* If you wish to test VTE before installing it, you may execute it directly from
-its build directory. As `_build` directory, it should be `_build/src/app/vte-[version]`.
-
-* You can pass `-Ddbg=true` option to meson if you wish to enable debug function.
-
-
-Debugging
----------
-
-After installing VTE with `-Ddbg=true` flag, you can use `VTE_DEBUG` variable to control
-VTE to print out the debug information
-
-```
-# You should change vte-[2.91] to the version you build
-$ VTE_DEBUG=selection ./_build/src/app/vte-2.91
-
-# Or, you can mixup with multiple logging level
-$ VTE_DEBUG=selection,draw,cell ./_build/src/app/vte-2.91
-
-$ Or, you can use `all` to print out all logging message
-$ VTE_DEBUG=all ./_build/src/app/vte-2.91
+```sh
+env VTE_SMOOTH_SCROLL=1 VTE_SMOOTH_SCROLL_WHEEL=1 \
+  ./build-demo/src/app/vte-2.91 --no-load-config --no-kinetic-scrolling
 ```
 
-For logging level information, please refer to enum [VteDebugFlags](src/debug.h).
+The standalone GTK 3 demo starts with both animations off. Set
+`VTE_SMOOTH_SCROLL=1` for live output and `VTE_SMOOTH_SCROLL_WHEEL=1` for
+scrollback. Xfce Terminal controls both through its own preferences.
+The GTK 4 build retains upstream scrolling.
 
+## Arch Linux
 
-Contributing
-------------
+Download the `xfce4-terminal-silkvte-*.src.tar.gz` source package from
+[Releases](https://github.com/Terrydaktal/silkvte/releases). Extract it
+and review the [recipe](packaging/arch/PKGBUILD.in) and patch. With
+`base-devel` installed, run the following from the extracted directory.
 
-Bugs should be filed here: https://gitlab.gnome.org/GNOME/vte/issues/
-Please note that this is *not a support forum*; if you are a end user,
-always file bugs in your distribution's bug tracker, or use their
-support forums.
+```sh
+makepkg -si &&
+  xfce4-terminal-silkvte
+```
 
-If you want to provide a patch, please attach them to an issue in GNOME
-GitLab, in the format output by the git format-patch command.
+Open **Xfce Terminal (SilkVTE)** from the application menu to start it
+again. The package uses a private library and a separate launcher. You can
+keep the distribution’s terminal installed. Both use your saved Xfce
+preferences.
 
-When providing a patch, make sure to add the correct licensing headers to
-each new file. If code was taken from somewhere else, note from where it was
-taken and under which license it was there. You must only contribute code
-that you have either written yourself, or that was copied from a source
-whose license is LGPL3+ compatible. You may not contribute any code that
-was written, whether wholly or partly, by using AI in any form.
+To build the same package from a full Git checkout, see
+[Preparing release files](FORK-VERSIONING.md#preparing-release-files).
+
+## Use it in Xfce Terminal
+
+The [companion Xfce Terminal fork](https://github.com/Terrydaktal/xfce4-terminal)
+normally builds a pinned version of the renderer. To try this checkout of
+SilkVTE, start in the directory containing `silkvte/`. With the terminal’s
+build dependencies installed, link the checkout into a fresh copy of the
+terminal before running Meson.
+
+```sh
+git clone https://github.com/Terrydaktal/xfce4-terminal.git &&
+  cd xfce4-terminal &&
+  vte_dir=$(sed -n 's/^directory = //p' subprojects/vte.wrap) &&
+  ln -sT ../../silkvte "subprojects/$vte_dir" &&
+  meson setup build -Dpatched-vte=true &&
+  meson compile -C build &&
+  ./build/terminal/xfce4-terminal --disable-server
+```
+
+The link command uses GNU `ln` and requires an unused destination.
+`--disable-server` opens a new process with the freshly built library.
+Your system VTE stays unchanged.
+
+Open **Preferences → General → Smooth scrolling** to adjust each animation.
+These defaults apply to fresh profiles in the Arch package and the current
+development build. Saved preferences take precedence.
+
+| Control | Xfce Terminal default | What it changes |
+|---|---:|---|
+| Animate terminal output | On | Scroll the transcript as new lines arrive |
+| Acceleration time | 50 ms | How gradually incoming text starts moving |
+| Deceleration time | 70 ms | How gradually output settles after a burst |
+| Maximum lag | 20 rows | How far animation can trail a continuous stream |
+| Animate mouse wheel and touchpad | On | Smooth movement through scrollback |
+| Rows per wheel notch | 9 | Distance per click in native scrollback and compatible local tmux sessions |
+| Wheel animation time | 155 ms | Duration of a single wheel step |
+| Touchpad settle time | 200 ms | Time to align with a row after a gesture when GTK kinetic scrolling is off |
+
+**Using tmux?** Mouse-aware applications choose how many rows to move.
+SilkVTE animates the movement they actually display. The Xfce wheel-distance
+setting also works in local tmux history when the server has compatible
+bindings that implement `@xfce-wheel-integration`. Remote sessions keep
+their own scroll distance.
+
+## How it works
+
+- **Live output.** The widget retains the outgoing pixels and uses the GTK
+  frame clock to move them alongside the new text. It carries speed across
+  updates and gradually catches up as the lag limit approaches. A single large
+  redraw can briefly exceed that limit so the start of the change stays visible.
+- **Wheel and touchpad.** Fractional wheel steps accumulate across clicks.
+  Rapid input extends the current movement. Reversing the wheel first cancels
+  the distance still waiting to be shown.
+- **Full-screen redraws.** Programs such as tmux, Codex and Pi can rewrite
+  rows in place. SilkVTE compares the text before and after a repaint to find
+  the moving region and leave a stationary prompt or status bar in place.
+  If the match is ambiguous, a redraw can still appear as a jump.
+
+The fork also keeps PTY output flowing during a selection drag. An unchanged
+selection stays highlighted. The Xfce integration can hand a drag to tmux
+and export retained VTE history as plain text or HTML.
+
+## Which version am I running?
+
+Run `./build-comparison/src/app/silkvte-demo --version` after building the
+demo. The first number is the SilkVTE release, `0.0.N`, where `N` counts
+first-parent commits since the upstream fork point. The rest identifies
+the exact library build. GNOME VTE keeps its own version and ABI.
+[Versioning details](FORK-VERSIONING.md) cover build numbers, source
+archives and shallow clones.
+
+## Reporting a scrolling problem
+
+[Open an issue](https://github.com/Terrydaktal/silkvte/issues/new) and include
+your terminal version, X11 or Wayland, refresh rate and whether tmux was
+running. Describe whether the jump occurred during live output, wheel input
+or a touchpad gesture. A short recording with private text removed helps.
+
+## Development
+
+From the SilkVTE checkout, run the native tests after compiling the demo.
+The [GTK 3 tests](src/live-scroll-test.c) track pixels across frames to
+catch split tool output, clipped lines and jumps when a window first fills.
+They require a display. On a headless machine with Xvfb and the GTK X11
+backend, run
+
+```sh
+GDK_BACKEND=x11 xvfb-run -a meson test -C build-demo --print-errorlogs
+```
+
+The [Xfce integration tests](https://github.com/Terrydaktal/xfce4-terminal/blob/main/tests/test-terminal-smooth-scroll.c)
+cover wheel bursts, reversals, selection drags and streaming command
+previews. From the `xfce4-terminal/` directory built above, run
+
+```sh
+GDK_BACKEND=x11 xvfb-run -a meson test -C build --print-errorlogs terminal-smooth-scroll
+```
+
+<details>
+<summary><strong>Source layout and integration points</strong></summary>
+
+```text
+silkvte/
+├── meson.build, meson_options.txt   Build configuration and dependency checks
+├── run-demo                         Build and run the GTK 3 comparison
+├── FORK-*                           Upstream boundary, counters, history and rules
+├── scripts/                         Version readers, build counters and release export
+├── packaging/arch/                  Arch recipe template, patch and launcher
+├── tests/                           Fork versioning and release guard tests
+├── src/
+│   ├── app/silkvte-demo.c           Two GTK 3 terminals driven by a shared timer
+│   ├── vte.cc, vteinternal.hh       Frame timing, row matching and scroll state
+│   ├── vteseq.cc                    Terminal control sequences
+│   ├── live-scroll-test.c           GTK 3 scrolling and redraw tests
+│   ├── widget.cc, widget.hh         GTK events and wheel input
+│   ├── vtegtk.cc                    GTK API and private Xfce hooks
+│   ├── vte/                         Public headers
+│   └── app/                         GTK sample application
+├── subprojects/                     Meson dependency definitions
+├── bindings/                        Introspection and Vala bindings
+├── perf/                            Rendering samples and stress tests
+├── doc/                             Reference material and scrolling recordings
+└── po/                              Translations
+```
+
+Meson generates the parser and mode tables, builds the widget, and links
+the sample and tests against it. The GTK 3 library retains the upstream
+`libvte-2.91` name. A standalone system installation can conflict with your
+distribution’s VTE. The Xfce build installs its copy privately.
+
+The Xfce-specific setters in [`src/vtegtk.cc`](src/vtegtk.cc) are
+`vte_terminal_set_xfce_smooth_scroll_output` and
+`vte_terminal_set_xfce_smooth_scroll_wheel`. They are private to the fork.
+See [the terminal’s call sites](https://github.com/Terrydaktal/xfce4-terminal/blob/main/terminal/terminal-screen.c)
+for an integration example.
+
+</details>
+
+<details>
+<summary><strong>Build scripts and manual test tools</strong></summary>
+
+Meson runs the generators it needs. The manual tools are independent and
+can be used in any order. Use a disposable terminal for stress tests.
+
+| Build or maintenance script | Input and result |
+|---|---|
+| `run-demo` | Configures a local GTK 3 build and opens the comparison, or prints the build identity with `--version`. |
+| `scripts/source-version.sh` | Reads the current revision and prints its provenance, public version, tag or commit. |
+| `scripts/build-version.sh` | Reserves a build and writes the version files to a build directory. |
+| `scripts/bump-version.sh` | Records an explicit upstream port or full history rewrite in the fork ledger. |
+| `scripts/fork_version.py` | Reads Git or exported provenance and generates Meson’s compiled build identity. |
+| `scripts/prepare_release.py` | Exports committed sources and optional Arch packaging into a numbered directory. |
+| `src/parser-seq.py`, `src/modes.py` | Turn built-in sequence and mode definitions into C/C++ include files in the target directory. |
+| `src/minifont-coverage.py` | Reads minifont source files and writes glyph coverage or test data. |
+| `src/unicode-width-generate.py` | Reads GLib Unicode properties and prints character width tables. |
+| `src/terminfo/run_tic.py` | Compiles a terminfo source and extracts the requested entries. |
+| `src/app/meson_desktopfile.py` | Checks installed desktop entries and optionally hides the sample app in GNOME. |
+| `src/vte.sh.in`, `src/vte.csh.in` | Shell templates that report the working directory to the terminal using the installed encoder. |
+| `src/test-vte-urlencode-cwd.sh`, `src/check-doc-syntax.sh` | Check the supplied encoder against sample paths and scan documentation for markup errors, respectively. |
+| `meson_changelog.sh`, `meson_subprojects.sh` | During distribution packaging, write the Git history to `ChangeLog` and fetch dependencies into the distribution tree. |
+| `.gitlab-ci/make-release.sh` | Upstream release helper that takes a token file, ref and version and triggers GNOME GitLab pipelines. |
+
+| Manual tool | Input and result |
+|---|---|
+| `src/decset`, `src/osc`, `src/window` | Emit terminal mode, operating system or window control sequences from the supplied arguments. |
+| `perf/inc.sh`, `perf/utf8.sh` | Print a counter or repeat the UTF-8 sample for an optional count. Run the latter from `perf/`. |
+| `perf/256test.sh`, `perf/deco.sh`, `perf/sgr-test.sh` | Display colour, decoration and text attribute samples. The first two accept a colour syntax option. |
+| `perf/img.sh`, `perf/checkered.sh` | Render an image file in terminal colours or display a text file over a checkerboard. |
+| `perf/1fb.sh`, `perf/block.py`, `perf/legacy.py` | Print glyph charts for U+1FBxx, a supplied hexadecimal block or legacy computing symbols. |
+| `perf/line-drawing-missing.sh` | Compare line drawing characters with `boxes.txt` in the current directory and print missing code points. |
+| `perf/bidi.sh`, `perf/printwinsize.py` | Define shell aliases for bidirectional text modes or print terminal dimensions from standard input. |
+| `perf/vim.sh`, `perf/scroll.vim` | Run timed Vim scrolling exercises on `UTF-8-demo.txt` using the bundled Vim functions. |
+| `perf/random.sh` | Write random bytes to the terminal and reset its state. |
+
+</details>
+
+## Credits and licensing
+
+SilkVTE builds on the work of the [VTE developers](AUTHORS).
+[SilkTerm](https://github.com/yottacore/silkterm) inspired the smooth output
+experiment. SilkVTE is an independent project with its own GTK implementation.
+
+See [COPYING.README](COPYING.README) and the individual source headers for
+licensing. For upstream VTE work, follow the
+[GNOME project's contribution guidelines](https://gitlab.gnome.org/GNOME/vte/-/blob/master/README.md#contributing).
