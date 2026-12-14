@@ -8763,7 +8763,8 @@ Terminal::screen_set_size(VteScreen *screen_,
 	VteVisualPosition below_viewport;
 	VteVisualPosition below_current_paragraph;
         VteVisualPosition selection_start, selection_end;
-	VteVisualPosition *markers[7];
+	VteVisualPosition *markers[9];
+        VteVisualPosition origin, last;
         gboolean was_scrolled_to_top = (long(ceil(screen_->scroll_delta)) == long(ring->delta()));
         gboolean was_scrolled_to_bottom = ((long) screen_->scroll_delta == screen_->insert_delta);
 	glong old_top_lines;
@@ -8808,8 +8809,25 @@ Terminal::screen_set_size(VteScreen *screen_,
 
 	old_top_lines = below_current_paragraph.row - screen_->insert_delta;
 
-	if (do_rewrap && old_columns != m_column_count)
-		ring->rewrap(m_column_count, markers);
+        if (do_rewrap && old_columns != m_column_count) {
+                /* Rewrap renumbers even unwrapped history rows. Keep the
+                 * half-cell endpoints used by the next drag tick in sync
+                 * with the resolved span, including a backwards selection. */
+                auto const drag = screen_ == m_screen && m_selecting && markers[4] &&
+                                  !m_selection_block_mode && m_selection_origin.row() >= 0 &&
+                                  m_selection_last.row() >= 0;
+                if (drag) {
+                        origin = {m_selection_origin.row(), m_selection_origin.halfcolumn().column()};
+                        last = {m_selection_last.row(), m_selection_last.halfcolumn().column()};
+                        markers[6] = &origin;
+                        markers[7] = &last;
+                }
+                ring->rewrap(m_column_count, markers);
+                if (drag) {
+                        m_selection_origin = {origin.row, origin.col, m_selection_origin.halfcolumn().half()};
+                        m_selection_last = {last.row, last.col, m_selection_last.halfcolumn().half()};
+                }
+        }
 
 	if (long(ring->length()) > m_row_count) {
 		/* The content won't fit without scrollbars. Before figuring out the position, we might need to
