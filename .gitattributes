@@ -1,2 +1,3 @@
 *.txt	diff
+/packaging/arch/*.patch whitespace=-blank-at-eol
 /ARCHIVE-COMMIT export-subst

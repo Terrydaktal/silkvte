@@ -1,0 +1,3 @@
+#!/bin/sh
+# Start the bundled renderer even if another Xfce Terminal is already running.
+exec /usr/lib/xfce4-terminal-silkvte/bin/xfce4-terminal --disable-server "$@"

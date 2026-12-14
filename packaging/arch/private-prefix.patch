@@ -1,0 +1,27 @@
+--- a/meson.build
++++ b/meson.build
+@@ -217,5 +217,5 @@
+   '-DSYSCONFDIR="@0@"'.format(get_option('prefix') / get_option('sysconfdir')),
+   '-DHAVE_XFCE_REVISION_H=1',
+-  '-DTERMINAL_UPDATE_HELPER_BUILD="@0@"'.format(meson.source_root() / 'terminal/update/terminal-update-helper.py'),
++  '-DTERMINAL_UPDATE_HELPER_BUILD=TERMINAL_UPDATE_HELPER_INSTALLED',
+   '-DTERMINAL_UPDATE_HELPER_INSTALLED="@0@"'.format(get_option('prefix') / get_option('libexecdir') / 'xfce4-terminal/update/terminal-update-helper.py'),
+   '-DTERMINAL_UPDATE_PYTHON="@0@"'.format(find_program('python3').path()),
+--- a/terminal/main.c
++++ b/terminal/main.c
+@@ -219,4 +219,6 @@
+   /* initialize GTK: do this before our parsing so GTK parses its options first */
+   gtk_init (&argc, &argv);
++  xfce_resource_push_path (XFCE_RESOURCE_DATA, DATADIR);
++  gtk_icon_theme_append_search_path (gtk_icon_theme_get_default (), DATADIR "/icons");
+ 
+   /* parse some options we need in main, not the windows attrs */
+--- a/terminal/terminal-app.c
++++ b/terminal/terminal-app.c
+@@ -1239,5 +1239,5 @@
+                                                      xfce_get_homedir (),
+                                                      NULL,
+-                                                     PACKAGE_NAME ".desktop");
++                                                     TERMINAL_DESKTOP_FILE);
+       if (xfce_sm_client_connect (app->session_client, &err))
+         {

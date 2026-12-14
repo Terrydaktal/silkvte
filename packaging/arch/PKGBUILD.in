@@ -1,0 +1,74 @@
+# Maintainer: Terrydaktal
+# shellcheck shell=bash disable=SC2034,SC2154
+pkgname=xfce4-terminal-silkvte
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Xfce Terminal with pixel-smooth output and scrollback, installed alongside xfce4-terminal'
+arch=(x86_64)
+url=https://github.com/Terrydaktal/silkvte
+license=(GPL-2.0-or-later LGPL-3.0-or-later MIT)
+depends=(at-spi2-core cairo fribidi gdk-pixbuf2 glib2 glibc gnutls gtk3 icu json-glib
+  libgcc libstdc++ libutempter libx11 libxfce4ui libxfce4util lz4 pango pcre2
+  python 'simdutf>=6.2.0' systemd-libs xfconf)
+makedepends=('fmt>=11' glib2-devel 'meson>=1.3.2')
+checkdepends=(xorg-server-xvfb xorg-xauth)
+# VTE explicitly disables link-time optimisation.
+options=(!lto)
+_terminal=9a58f942cd6c678ff63236831e1afabcab7b4b1e
+_renderer_url="$url/releases/download/v$pkgver/silkvte-$pkgver.tar.gz"
+source=(
+  "xfce4-terminal-$_terminal.tar.gz::https://codeload.github.com/Terrydaktal/xfce4-terminal/tar.gz/$_terminal"
+  "silkvte-$pkgver.tar.gz::$_renderer_url"
+  private-prefix.patch
+  xfce4-terminal-silkvte
+)
+noextract=("silkvte-$pkgver.tar.gz")
+sha256sums=(
+  ce9020a8a36027d6b7df7de52b7f8fd1bac135cf4f6c851f98e6f86091936dec
+  @SHA256@
+  fc0ac35ceda420b449c315e2c6e9bd7df10da0c552b02de9c2848e46177155b2
+  c0f72079f01ae6bbf7ed15b41fcbec9c340850421a76f32a31839128178f9d44
+)
+
+prepare() {
+  cd "xfce4-terminal-$_terminal" || return
+  # Keep colour schemes, the icon and the installed helper under our private prefix.
+  patch -Np1 -i "$srcdir/private-prefix.patch"
+  # Build the exact renderer in the numbered source archive.
+  cat >subprojects/vte.wrap <<WRAP
+[wrap-file]
+directory = silkvte-$pkgver
+source_url = $_renderer_url
+source_filename = silkvte-$pkgver.tar.gz
+source_hash = ${sha256sums[1]}
+WRAP
+  mkdir -p subprojects/packagecache
+  ln -sf "$srcdir/silkvte-$pkgver.tar.gz" subprojects/packagecache/
+}
+
+build() {
+  export CXXFLAGS="$CXXFLAGS -ffile-prefix-map=$srcdir=."
+  export CPLUS_INCLUDE_PATH="$srcdir/xfce4-terminal-$_terminal/subprojects/silkvte-$pkgver/subprojects/fast_float/include"
+  meson setup "xfce4-terminal-$_terminal" build \
+    --prefix="/usr/lib/$pkgname" --libdir=lib --buildtype=plain --wrap-mode=nodownload \
+    -Dpatched-vte=true -Ddoc=false -Dgtk-layer-shell=disabled -Dlibutempter=enabled
+  meson compile -C build
+}
+
+check() {
+  GDK_BACKEND=x11 xvfb-run -a meson test -C build --no-rebuild \
+    --timeout-multiplier 3 --print-errorlogs terminal-smooth-scroll
+}
+
+package() {
+  meson install -C build --no-rebuild --destdir "$pkgdir"
+  install -Dm755 "$pkgname" "$pkgdir/usr/bin/$pkgname"
+  local share="$pkgdir/usr/lib/$pkgname/share"
+  local desktop="$share/applications/xfce4-terminal.desktop"
+  sed -i -e 's/^Exec=xfce4-terminal/Exec=xfce4-terminal-silkvte/' \
+    -e '/^Name[=\[]/s/$/ (SilkVTE)/' -e 's/^Icon=.*/Icon=utilities-terminal/' "$desktop"
+  install -Dm644 "$desktop" "$pkgdir/usr/share/applications/$pkgname.desktop"
+  local renderer="xfce4-terminal-$_terminal/subprojects/silkvte-$pkgver"
+  install -Dm644 "$renderer/subprojects/fast_float/LICENSE-MIT" "$pkgdir/usr/share/licenses/$pkgname/fast_float"
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" "$renderer"/COPYING.*
+}

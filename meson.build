@@ -796,6 +796,7 @@ silkvte_identity = custom_target(
 subdir('src')
 if get_option('tests') and not meson.is_subproject()
   test('fork-version', python, args: files('tests/test-fork-version.py'))
+  test('release-version', python, args: files('tests/test-release-version.py'))
 endif
 subdir('bindings')
 if not meson.is_subproject()
