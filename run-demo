@@ -1,0 +1,20 @@
+#!/bin/sh
+# Build only the comparison and its private GTK 3 library.
+set -eu
+cd "$(dirname "$0")"
+
+if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+  echo 'SilkVTE needs a graphical session. Run this command from a desktop terminal.' >&2
+  exit 1
+fi
+if ! command -v meson >/dev/null || ! command -v ninja >/dev/null; then
+  echo 'Install Meson, Ninja and the GTK 3 build dependencies listed in README.md.' >&2
+  exit 1
+fi
+
+build="build-comparison"
+if [ ! -f "$build/build.ninja" ]; then
+  meson setup "$build" -Dgtk4=false -Dgir=false -Dvapi=false -Dglade=false -Dtests=false
+fi
+meson compile -C "$build" silkvte-demo
+exec "./$build/src/app/silkvte-demo"

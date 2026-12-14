@@ -32,6 +32,13 @@ app_common_deps = [
 
 if get_option('gtk3')
 
+  executable(
+    'silkvte-demo',
+    'silkvte-demo.c',
+    dependencies: libvte_gtk3_dep,
+    install: false,
+  )
+
   app_gtk3_resource_data = files(
     'appmenu-gtk3.ui',
     'search-popover-gtk3.ui',
