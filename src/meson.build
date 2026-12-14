@@ -1034,6 +1034,15 @@ if get_option('gtk3')
   )
 
   test_units += [test_vtetypes,]
+
+  test_live_scroll = executable(
+    'test-live-scroll-gtk3',
+    sources: files('live-scroll-test.c'),
+    dependencies: libvte_gtk3_dep,
+    install: false,
+  )
+  test('test-live-scroll-gtk3', test_live_scroll,
+       env: ['VTE_SMOOTH_SCROLL=1', 'GDK_SCALE=1', 'NO_AT_BRIDGE=1'])
 endif
 
 # Run unit tests
