@@ -759,6 +759,7 @@ public:
                 bool redraw{};
                 int padding_rows{};
                 int replaced_rows{};
+                bool joined_preview{};
         };
         using RepaintRows = std::array<uint64_t, 256>;
         struct LiveScrollAnimation {
@@ -780,6 +781,7 @@ public:
                         vte::Freeable<cairo_surface_t> image;
                         int initial_offset{};
                         int appended{}; // extra travel queued during the reveal
+                        bool joined{};  // replacement continues into the incoming rows
                 } preview{};
                 int insert_bottom{};  // final top of the displaced prompt, in widget coordinates
                 int insert_mask{};    // replaced preview above the old prompt, in device pixels

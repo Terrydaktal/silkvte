@@ -11109,8 +11109,16 @@ Terminal::resolve_output_scroll() noexcept
                                 ++changed;
                         }
                 }
-                if (changed >= 2)
+                if (changed >= 2) {
                         pending.replaced_rows = last_output + 1 - first;
+                        /* A shorter wrap can put the first result in the
+                         * last row of the old preview. Exclude separate
+                         * blocks and repeated continuation markers. */
+                        auto const edge = last_output - move.amount;
+                        pending.joined_preview = after[edge] && after[edge + 1] &&
+                                after[edge] != before[last_output] &&
+                                !matching_list_blocks(*this, edge - 1, edge, true);
+                }
         };
         if (!move.amount && !pending.amount && fixed_activity && scrolling_up && previous_bottom < last_output) {
                 /* A delayed repaint can fill the live area after the history
@@ -11679,16 +11687,17 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
                  * Both versions use the same moving baseline. Never blend
                  * two sets of glyphs over one another. */
                 auto const& preview = animation.preview;
-                if (preview.image) {
-                        auto const travel = preview.initial_offset + preview.appended - pixel_offset;
+                auto const preview_start = preview.initial_offset + preview.appended;
+                auto const preview_travel = preview_start - pixel_offset;
+                if (preview.image && !(preview.joined && preview_travel > 0)) {
                         auto const rows = cairo_image_surface_get_height(preview.image.get()) / cell;
                         /* The first incoming row starts fading in on the
                          * first pixel of travel. Its heading must already
                          * be visible, even for a short outgoing preview. */
-                        auto const shown = std::max(int(travel > 0),
-                                int(std::lround(3. * rows * travel / preview.initial_offset)));
+                        auto const shown = std::max(int(preview_travel > 0),
+                                int(std::lround(3. * rows * preview_travel / preview.initial_offset)));
                         if (shown < rows) {
-                                auto const end = transcript_end + double(preview.initial_offset % cell - travel) / scale;
+                                auto const end = transcript_end + double(preview.initial_offset % cell - preview_travel) / scale;
                                 auto const remaining_height = (rows - shown) * height;
                                 cairo_save(cr);
                                 cairo_rectangle(cr, rect.x, end - remaining_height, rect.width, remaining_height);
@@ -11705,10 +11714,21 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
                  * keeping the short fade for the final line and typing. */
                 /* At most two fading rows and one partial row below. */
                 for (int i = first; i <= first + 2 && i < repaint_max_rows; ++i) {
-                        auto const fade = 0.23 * cell * (1 + animation.fade_steps[i]);
+                        auto fade = 0.23 * cell * (1 + animation.fade_steps[i]);
                         auto travel = (i + padding) * cell - pixel_offset;
                         if (i < animation.reveal_rows)
                                 travel = std::min(travel, animation.strip_offset - pixel_offset);
+                        /* Reflow the wrapped command as a unit. Fade into
+                         * the row it vacated first, then admit the next row
+                         * through the gap on the same moving baseline. */
+                        if (preview.joined) {
+                                if (i == preview_start / cell)
+                                        travel = std::min(travel, preview_travel);
+                                else if (i == preview_start / cell - 1) {
+                                        travel = std::min(travel, preview_travel - cell / 3);
+                                        fade = std::min(fade, 2. * cell / 3);
+                                }
+                        }
                         if (travel >= fade)
                                 break;
 
@@ -11800,7 +11820,8 @@ Terminal::prepare_live_reveal(LiveScrollAnimation& next, LiveScrollOperation con
                 auto const count = std::min(offset / cell + 2, repaint_max_rows - next.reveal_rows);
                 std::copy_n(previous.fade_steps.begin(), count, next.fade_steps.begin() + next.reveal_rows);
                 auto const& preview = previous.preview;
-                if (preview.image && 3 * (preview.initial_offset + preview.appended - offset) < preview.initial_offset) {
+                auto const travel = preview.initial_offset + preview.appended - offset;
+                if (preview.image && (preview.joined ? travel < cell : 3 * travel < preview.initial_offset)) {
                         next.preview = std::move(previous.preview);
                         next.preview.appended += next.strip_offset - offset;
                         return;
@@ -11816,6 +11837,7 @@ Terminal::prepare_live_reveal(LiveScrollAnimation& next, LiveScrollOperation con
         next.preview.image = make_live_surface(rect.width, height, geometry.scale);
         if (next.preview.image) {
                 next.preview.initial_offset = next.strip_offset;
+                next.preview.joined = pending.joined_preview;
                 auto const top = rect.y + rect.height - height + double(offset % cell) / geometry.scale;
                 auto cr = vte::take_freeable(cairo_create(next.preview.image.get()));
                 cairo_translate(cr.get(), -rect.x, -top);

@@ -544,10 +544,15 @@ output_burst(gconstpointer data)
 #define PANEL "\033[30;1HWorking\033[32;1HQueued inputs\033[34;1HChoose a schedule" \
               "\033[36;1H1. Daily\033[38;1H2. Weekly\033[40;1H3. Never\033[43;1HSubmit\033[44;1H"
 
-enum Redraw { PANEL_PAIR, PANEL_ADJACENT, PREVIEW_PAIR, THREE_INSERT, THREE_SCROLL, CLEAR_TAIL, CLEAR_PANEL, CLEAR_VISIBLE, INSERT_TAIL, INSERT_SCREEN };
+enum Redraw { PANEL_PAIR, PANEL_ADJACENT, PREVIEW_PAIR, THREE_INSERT, THREE_SCROLL,
+              REFLOW, REFLOW_SCROLL, REFLOW_INSERT,
+              SAME_WRAP, CLEAR_TAIL, CLEAR_PANEL, CLEAR_VISIBLE,
+              INSERT_TAIL, INSERT_SCREEN };
 
 static const int redraw_rows[] = {
-        [PANEL_PAIR] = 3, [PANEL_ADJACENT] = 2, [PREVIEW_PAIR] = 4, [THREE_INSERT] = 9, [THREE_SCROLL] = 17, [CLEAR_PANEL] = 3, [INSERT_SCREEN] = 0
+        [PANEL_PAIR] = 3, [PANEL_ADJACENT] = 2, [PREVIEW_PAIR] = 4, [CLEAR_PANEL] = 3,
+        [THREE_INSERT] = 9, [THREE_SCROLL] = 17,
+        [REFLOW] = 3, [REFLOW_SCROLL] = 3, [REFLOW_INSERT] = 3, [SAME_WRAP] = 4, [INSERT_SCREEN] = 0
 };
 
 static gboolean
@@ -557,20 +562,44 @@ has_panel(enum Redraw kind)
 }
 
 static void
+wrapped_command(GString* frame, enum Redraw kind, gboolean second)
+{
+        /* The shorter heading saves one continuation. The first line
+         * of output now occupies the last row of the running command. */
+        if (!second) {
+                g_string_append(frame, kind == SAME_WRAP ?
+                                "\033[36;1H• Running rg -n pattern src tests\r\n  │ README.md && git diff\r\n  │ --check" :
+                                "\033[35;1H• Running rg -n pattern src\r\n  │ tests README.md\r\n  │ && git diff\r\n  │ --check");
+                return;
+        }
+        g_string_append(frame, "\033[32;1H• Ran rg -n pattern src tests\r\n  │ README.md && git\r\n  │ diff --check");
+        char const* lines[] = {" └ src/main.c:20", "   tests/main.c:13", "   README.md:42", "   +14 lines"};
+        for (int i = 0; i < 4; ++i)
+                g_string_append_printf(frame, "\r\n\033[48;2;255;0;0m \033[0m%s", lines[i]);
+}
+
+static void
 redraw_frame(VteTerminal* term, enum Redraw kind, gboolean second)
 {
         gboolean panel = has_panel(kind);
+        gboolean wrapped = kind >= REFLOW && kind <= SAME_WRAP;
         int shift = second ? redraw_rows[kind] : 0;
         g_autoptr(GString) frame = g_string_new("\033[?2026h\033[?25l");
         if (second && (kind == INSERT_TAIL || kind == INSERT_SCREEN))
                 g_string_append(frame, kind == INSERT_TAIL ? "\033[31;r\033[31;1H\033[3T\033[r" : "\033[3T");
+        if (second && kind == REFLOW_SCROLL)
+                g_string_append(frame, "\033[1;33r\033[3S\033[r");
         if (second && kind == THREE_SCROLL)
                 g_string_append(frame, "\033[1;32r\033[17S\033[r");
+        if (second && kind == REFLOW_INSERT)
+                g_string_append(frame, "\033[33;r\033[33;1H\033[3T\033[r");
         g_string_append(frame, "\033[H\033[J");
         int history = panel ? 23 : kind == PREVIEW_PAIR ? 35 : 38;
         gboolean three = kind == THREE_INSERT || kind == THREE_SCROLL;
         if (three)
                 history = 15 + redraw_rows[kind];
+        if (wrapped)
+                history = 30 + redraw_rows[kind];
         for (int r = 1; r <= history - shift; ++r)
                 g_string_append_printf(frame, "\033[%d;1H%s %d", r, second && !shift ? "diff" : "history", r + shift);
         if (three) {
@@ -585,7 +614,9 @@ redraw_frame(VteTerminal* term, enum Redraw kind, gboolean second)
                 if (second || kind == THREE_INSERT)
                         g_string_append(frame, "\033[32;1H• Ran cd /demo\r\n  │ report\r\n  │ details"
                                         "\r\n  └ 246\r\n    247\r\n    248\r\n    +247 lines");
-        } else if (kind == PREVIEW_PAIR) {
+        } else if (wrapped)
+                wrapped_command(frame, kind, second);
+        else if (kind == PREVIEW_PAIR) {
                 g_string_append(frame, second ?
                         "\033[33;1H\033[48;2;255;0;0m \033[0m Explored\r\n  └ Search in README"
                         "\r\n\033[48;2;0;255;0m \033[0m Ran ps\r\n    │ head\r\n    └ PID\r\n      123" :
@@ -594,8 +625,11 @@ redraw_frame(VteTerminal* term, enum Redraw kind, gboolean second)
                 g_string_append_printf(frame, "\033[%d;1H• Explored\r\n  └ Search in README", 25 - shift);
         if (panel)
                 g_string_append(frame, "\033[25;1H• Ran ps\r\n    │ head\r\n    └ PID\r\n      123" PANEL);
-        else
-                g_string_append(frame, FOOTER "\033[?25h");
+        else {
+                g_string_append(frame, FOOTER);
+                if (kind != REFLOW_INSERT)
+                        g_string_append(frame, "\033[?25h");
+        }
         g_string_append(frame, "\033[?2026l");
         vte_terminal_feed(term, frame->str, frame->len);
 }
@@ -644,6 +678,7 @@ redraw(gconstpointer data)
         redraw_frame(term, kind, TRUE);
         pump(80000);
         int last = 0;
+        int visible = 0;
         gboolean intermediate = FALSE;
         for (int tick = 0; tick <= 180; ++tick) {
                 if (tick)
@@ -666,6 +701,35 @@ redraw(gconstpointer data)
                                         g_assert_cmpint((marker >> 16) & 255, >, (marker & 255) + 4);
                                         intermediate |= left > 0;
                                 }
+                        } else if (kind >= REFLOW && kind <= SAME_WRAP) {
+                                if (kind == SAME_WRAP) {
+                                        /* The continuation bar is unchanged. It must
+                                         * stay opaque while the result enters. */
+                                        int width = scale * (pad.left + 3 * vte_terminal_get_char_width(term));
+                                        for (int y = top + 37 * h; y < top + 38 * h; ++y)
+                                                g_assert_cmpint(memcmp(scanline(before, y), scanline(now, y - travel),
+                                                                       width * sizeof(guint32)), ==, 0);
+                                }
+                                /* Sample the four moving rows, including the
+                                 * gap above the fixed status. Each frame must
+                                 * contain a growing prefix of the results. */
+                                int count = 0;
+                                for (int i = 0; i < 4; ++i) {
+                                        int y = top + (34 + i) * h + left + h / 2;
+                                        if (y >= top + bottom * h)
+                                                break;
+                                        guint32 pixel = ((guint32 const*)scanline(now, y))[scale * pad.left];
+                                        if (((pixel >> 16) & 255) > (pixel & 255) + 4) {
+                                                g_assert_cmpint(i, ==, count);
+                                                ++count;
+                                        }
+                                }
+                                g_assert_cmpint(count, >=, visible);
+                                g_assert_cmpint(count, <=, visible + 1);
+                                visible = count;
+                                intermediate |= count == 1 && travel > 0 && travel < h;
+                                if (!left)
+                                        g_assert_cmpint(count, ==, 4);
                         } else if (kind == PREVIEW_PAIR) {
                                 /* A result below the replacement must never
                                  * appear before the replacement heading. */
@@ -711,6 +775,10 @@ main(int argc, char** argv)
         g_test_add_data_func("/motion/redraw/preview-pair", GINT_TO_POINTER(PREVIEW_PAIR), redraw);
         g_test_add_data_func("/motion/redraw/three-insert", GINT_TO_POINTER(THREE_INSERT), redraw);
         g_test_add_data_func("/motion/redraw/three-scroll", GINT_TO_POINTER(THREE_SCROLL), redraw);
+        g_test_add_data_func("/motion/redraw/reflow", GINT_TO_POINTER(REFLOW), redraw);
+        g_test_add_data_func("/motion/redraw/reflow-scroll", GINT_TO_POINTER(REFLOW_SCROLL), redraw);
+        g_test_add_data_func("/motion/redraw/reflow-insert", GINT_TO_POINTER(REFLOW_INSERT), redraw);
+        g_test_add_data_func("/motion/redraw/same-wrap", GINT_TO_POINTER(SAME_WRAP), redraw);
         g_test_add_data_func("/motion/redraw/clear-visible", GINT_TO_POINTER(CLEAR_VISIBLE), redraw);
         g_test_add_data_func("/motion/redraw/clear-tail", GINT_TO_POINTER(CLEAR_TAIL), redraw);
         g_test_add_data_func("/motion/redraw/clear-panel", GINT_TO_POINTER(CLEAR_PANEL), redraw);
