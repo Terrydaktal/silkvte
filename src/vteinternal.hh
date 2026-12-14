@@ -842,7 +842,7 @@ public:
          * Coordinates are relative to the application's viewport. */
         struct WheelDrag {
                 bool rectangle{}, released{};
-                vte::grid::coords anchor{}, end{};
+                vte::grid::coords anchor{}, end{}, last_report{};
                 vte::grid::span reported{};
                 enum class Layer { NORMAL, TEXT, HIGHLIGHT } layer{Layer::NORMAL};
                 vte::Freeable<cairo_surface_t> highlight{}, outgoing{};

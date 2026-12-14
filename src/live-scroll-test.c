@@ -890,6 +890,33 @@ record_mouse_report(VteTerminal* terminal G_GNUC_UNUSED, const char* text, guint
         g_string_append_len(reports, text, len);
 }
 
+/* Start from a selection already handed to tmux. The in-between row
+ * remains part of the gesture until the pointer crosses its midpoint. */
+static void
+check_edge_reports(VteTerminal* terminal, gboolean down, int x, int top, int h, int w)
+{
+        int const row = down ? vte_terminal_get_row_count(terminal) - 1 : 0;
+        int const direction = down ? -1 : 1;
+        int const edge = top + row * h + h / 2;
+        int const inside = edge + direction * (h + h / 4);
+        int const near_edge = edge + direction * (h - h / 4);
+        g_autoptr(GString) reports = g_string_new(NULL);
+        gulong handler = g_signal_connect(terminal, "commit", G_CALLBACK(record_mouse_report), reports);
+        drag_event(terminal, GDK_MOTION_NOTIFY, x, edge, GDK_BUTTON1_MASK, down);
+        drag_event(terminal, GDK_MOTION_NOTIFY, x + w, edge, GDK_BUTTON1_MASK, down);
+        drag_event(terminal, GDK_MOTION_NOTIFY, x + w, near_edge, GDK_BUTTON1_MASK, down);
+        drag_event(terminal, GDK_MOTION_NOTIFY, x + w, inside, GDK_BUTTON1_MASK, down);
+        drag_event(terminal, GDK_MOTION_NOTIFY, x, edge, GDK_BUTTON1_MASK, down);
+        drag_event(terminal, GDK_MOTION_NOTIFY, x + 2 * w, edge, GDK_BUTTON1_MASK, down);
+        drag_event(terminal, GDK_BUTTON_RELEASE, x + 2 * w, edge, GDK_BUTTON1_MASK, down);
+        g_signal_handler_disconnect(terminal, handler);
+        /* Only entry, retreat, re-entry and the final column plus release. */
+        g_autofree char* expected = g_strdup_printf(
+                "\033[<32;15;%dM\033[<32;16;%dM\033[<32;15;%dM\033[<32;17;%dM\033[<0;17;%dm",
+                row + 1, row + direction + 1, row + 1, row + 1, row + 1);
+        g_assert_cmpstr(reports->str, ==, expected);
+}
+
 /* A red marker travels with the grid. In a different column, the green
  * selection edge must always be on the text row under the stationary mouse. */
 static void
@@ -949,6 +976,11 @@ check_drag(gconstpointer data)
                 if (!sent) {
                         if (!local)
                                 vte_terminal_delegate_selection_drag(terminal);
+                        if (ABS(mode) == 4) {
+                                check_edge_reports(terminal, down, x, pad.top, h, w);
+                                gtk_widget_destroy(window);
+                                return;
+                        }
                         drag_event(terminal, GDK_SCROLL, x, y, GDK_BUTTON1_MASK, down);
                         if (release)
                                 g_signal_connect(terminal, "commit", G_CALLBACK(record_mouse_report), reports);
@@ -1069,6 +1101,8 @@ main(int argc, char** argv)
         g_test_init(&argc, &argv, NULL);
         if (!gtk_init_check(&argc, &argv))
                 return 77;
+        g_test_add_data_func("/live-scroll/drag/edge-up", GINT_TO_POINTER(4), check_drag);
+        g_test_add_data_func("/live-scroll/drag/edge-down", GINT_TO_POINTER(-4), check_drag);
         g_test_add_data_func("/live-scroll/drag/release", GINT_TO_POINTER(3), check_drag);
         g_test_add_data_func("/live-scroll/drag/history", GINT_TO_POINTER(0), check_drag);
         g_test_add_data_func("/live-scroll/drag/tmux-up", GINT_TO_POINTER(1), check_drag);

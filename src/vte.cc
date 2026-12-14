@@ -6892,6 +6892,26 @@ Terminal::maybe_send_mouse_drag(vte::grid::coords const& unconfined_rowcol,
 		if (m_mouse_tracking_mode < MouseTrackingMode::eCELL_MOTION_TRACKING)
 			return false;
 
+#if VTE_GTK == 3
+                if (m_wheel_drag && !m_wheel_drag.released && m_mouse_pressed_buttons == 1) {
+                        auto& last = m_wheel_drag.last_report;
+                        auto const y = view_coords_from_event(event).y;
+                        /* A horizontal report on the edge cancels tmux's repeat
+                         * timer. The local highlight follows the real pointer;
+                         * keep the server on the edge until the pointer retreats
+                         * half a row past it. Compare with the last sent cell,
+                         * since that retreat can happen within a single cell. */
+                        auto const margin = m_cell_height + m_cell_height / 2;
+                        if ((last.row() == 0 && y < margin) ||
+                            (last.row() == m_row_count - 1 && y >= m_row_count * m_cell_height - margin))
+                                return false;
+                        auto const point = vte::grid::coords{rowcol.row() - m_screen->insert_delta, rowcol.column()};
+                        if (point == last || !feed_mouse_event(rowcol, 1, true, false))
+                                return false;
+                        last = point;
+                        return true;
+                }
+#endif
 		if (m_mouse_tracking_mode < MouseTrackingMode::eALL_MOTION_TRACKING) {
 
                         if (m_mouse_pressed_buttons == 0) {
@@ -11391,6 +11411,7 @@ Terminal::begin_wheel_drag() noexcept
                 anchor.set_column(left ? selection.end_column() - 1 : selection.start_column());
         }
         drag.anchor = {anchor.row() - m_screen->insert_delta, anchor.column()};
+        drag.last_report = wheel_drag_point(m_mouse_last_position, 0);
         /* The first response can already contain a scroll. Retain the text
          * under the local highlight before any application repaint arrives. */
         m_live_scroll_frame_dirty = true;
@@ -11424,7 +11445,7 @@ Terminal::finish_wheel_drag(vte::view::coords pos, vte::grid::coords& release) n
         auto const point = wheel_drag_point(pos, m_live_scroll_last_offset);
         release = confine_grid_coords({point.row() + m_screen->insert_delta, point.column()});
         drag.end = {release.row() - m_screen->insert_delta, release.column()};
-        if (m_live_scroll_last_offset)
+        if (drag.end != drag.last_report)
                 feed_mouse_event(release, 1, true, false);
         if (drag.outgoing && m_live_scroll_last_offset)
                 drag.released = true;
@@ -11776,6 +11797,7 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
         m_output_before.reset();
         auto pending = std::exchange(m_live_scroll_pending, {});
         auto& drag = m_wheel_drag;
+        auto const edge_step = drag && !pending.wheel && std::abs(pending.amount) == 1 && !pending.insert_rows;
         if (drag && pending.amount && !pending.insert_rows) {
                 /* Holding a drag at the edge also scrolls tmux, without
                  * another wheel report. Track the confirmed row movement. */
@@ -11884,7 +11906,13 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                                 next.footer_height = height - rect.height;
                         else if (pending.padding_rows)
                                 prepare_live_reveal(next, pending, offset, skipped != 0);
-                        if (pending.wheel)
+                        if (edge_step && std::abs(offset) <= 2 * geometry.cell_height * geometry.scale) {
+                                /* tmux repeats every 50 ms. Blend two steps at
+                                 * most so leaving the edge stops promptly. */
+                                next.wheel_duration = std::min<int64_t>(m_mouse_scroll_wheel_duration,
+                                                                        100 * G_TIME_SPAN_MILLISECOND);
+                                next.wheel_tangent = std::clamp(velocity * next.wheel_duration, 0., 3. * next.distance);
+                        } else if (pending.wheel)
                                 retarget_reported_wheel(next, frame_clock, offset, pixels);
                         else if (offset && !layout_change) {
                                 /* Catch up before hitting the hard limit. Filter
