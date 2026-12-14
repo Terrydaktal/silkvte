@@ -11682,7 +11682,11 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
                 if (preview.image) {
                         auto const travel = preview.initial_offset + preview.appended - pixel_offset;
                         auto const rows = cairo_image_surface_get_height(preview.image.get()) / cell;
-                        auto const shown = int(std::lround(3. * rows * travel / preview.initial_offset));
+                        /* The first incoming row starts fading in on the
+                         * first pixel of travel. Its heading must already
+                         * be visible, even for a short outgoing preview. */
+                        auto const shown = std::max(int(travel > 0),
+                                int(std::lround(3. * rows * travel / preview.initial_offset)));
                         if (shown < rows) {
                                 auto const end = transcript_end + double(preview.initial_offset % cell - travel) / scale;
                                 auto const remaining_height = (rows - shown) * height;
