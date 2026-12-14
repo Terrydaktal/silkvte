@@ -4161,6 +4161,38 @@ fixed_footer(RepaintRows const& before, RepaintRows const& after, int rows, int 
         return false;
 }
 
+/* A status block above a bottom-anchored prompt can gain or lose detail
+ * lines. Locate the separator from the bottom of the final grid, even if
+ * the user is typing, the usage text changes or the cursor is hidden. */
+int
+activity_start(RepaintRows const& before, RepaintRows const& after,
+               int rows, int cursor, int shift) noexcept
+{
+        if (cursor < 5 || cursor < rows / 2 || cursor >= rows - 1)
+                return -1;
+
+        auto const tail = cursor - 3;
+        auto const start = [&](RepaintRows const& frame) {
+                if (!frame[rows - 1] || !frame[cursor] || frame[cursor - 1] || frame[cursor - 2] || !frame[tail])
+                        return -1;
+                auto first = tail;
+                while (first && frame[first - 1])
+                        --first;
+                return first;
+        };
+        auto const old = start(before);
+        auto const first = start(after);
+        if (old < 2 || first < 2)
+                return -1;
+
+        /* A paragraph can also end two rows above the prompt. If its
+         * leading gap or last line travelled with the page, the paragraph
+         * belongs to the transcript, including across a split repaint. */
+        if (shift && (old - first == shift || (shift <= tail && before[tail] == after[tail - shift])))
+                return -1;
+        return first;
+}
+
 /* A command can gain result lines or be committed along with other commands.
  * Measure the old preview up to its footer gap, independently of how many
  * rows were inserted. */
@@ -10699,6 +10731,8 @@ Terminal::resolve_output_scroll() noexcept
                 after[cursor] && !after[cursor - 1] && !after[cursor - 2];
         auto const fixed_prompt = prompt && before[cursor] == after[cursor] &&
                 fixed_footer(before, after, m_row_count, cursor - 1);
+        auto const activity = activity_start(before, after, m_row_count, cursor_row, move.amount);
+        auto const fixed_activity = activity >= 0;
         auto const raised_prompt = prompt && !before[tail] && before[cursor + 1] == after[cursor] &&
                 matches_insert_shift(after, before, m_row_count, cursor, 1);
         /* When a completed heading wraps onto one fewer line the activity
@@ -10706,7 +10740,7 @@ Terminal::resolve_output_scroll() noexcept
          * the newly empty last row distinguish this from a new paragraph. */
         auto const raised_activity = prompt_moved_up && raised_prompt && tail >= 2 &&
                 before[tail + 1] && before[tail - 1] && after[tail] && !after[tail - 1] && after[tail - 2];
-        auto const last_output = raised_activity ? tail - 2 : tail;
+        auto const last_output = fixed_activity ? activity - 2 : raised_activity ? tail - 2 : tail;
         if (move.amount && !move.top && raised_activity && move.bottom == tail)
                 move.bottom = last_output;
         if (move.amount && !move.top && prompt && move.bottom < last_output &&
@@ -10726,6 +10760,14 @@ Terminal::resolve_output_scroll() noexcept
         if (move.amount && (!move.top || !std::equal(before.begin(), before.begin() + move.top, after.begin())) &&
             wait_for_repaint(move.top ? move.top : move.bottom, move.amount))
                 return false;
+
+        if (!move.amount && !pending.amount && fixed_activity && scrolling_up && previous_bottom < last_output) {
+                /* A delayed repaint can fill the live area after the history
+                 * has started scrolling. Extend the existing trajectory. */
+                m_live_scroll_animation.rect.height = (last_output + 1) * m_cell_height;
+                gtk_widget_queue_draw(m_widget);
+        }
+
         /* Inline TUIs can insert lines in the composer and repaint the
          * transcript above it in the same frame. The reverse index only
          * describes the composer. Prefer verified transcript motion. */
@@ -10738,6 +10780,19 @@ Terminal::resolve_output_scroll() noexcept
             move.bottom >= m_row_count / 2 &&
             rect.y >= m_border.top + (move.bottom + 1 - move.amount) * m_cell_height)
                 move.top = 0;
+        /* In an inline transcript the command describes only the history
+         * operation. The final grid establishes the net page displacement,
+         * even when the two counts disagree. Never animate a prefix alone. */
+        auto const history_scroll = pending.amount > 0 && rect.y == m_border.top && !m_live_scroll_pending_invalid;
+        if (fixed_activity && history_scroll && !move.amount && pending.amount <= last_output)
+                move = {0, last_output, pending.amount};
+        auto const page = fixed_activity && move.amount && move.amount <= last_output &&
+                (!move.top || history_scroll || !std::equal(before.begin(), before.begin() + move.top, after.begin()));
+        if (page) {
+                move.top = 0;
+                move.bottom = last_output;
+        }
+
         /* A partial scroll command describes only the committed history.
          * If the same displacement continues through the repainted preview,
          * move both together, stopping above the independently fixed footer. */
@@ -10746,7 +10801,7 @@ Terminal::resolve_output_scroll() noexcept
                 rect.height <= (move.bottom + 1 - move.top) * m_cell_height &&
                 (fixed_footer(before, after, m_row_count, move.bottom) ||
                  (raised_prompt && move.bottom == last_output));
-        if (move.amount && (history_only || !pending.amount ||
+        if (move.amount && (page || history_only || !pending.amount ||
                             (move.top == 0 && (pending.amount < 0 || m_live_scroll_pending_invalid)))) {
                 pending = {};
                 m_live_scroll_pending_invalid = false;

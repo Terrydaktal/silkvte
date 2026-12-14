@@ -111,23 +111,77 @@ check_reverse_index(void)
  * travel with the green history marker right up to the fixed blue footer. */
 enum FullScreenUpdate {
         WRAP, EDITED_WRAP, SHORT_TOOL, TWO_LINE_TOOL, SINGLE_RESULT, SHORT_RESULT,
-        WRAPPED_TOOL, MIXED_TOOL, REPEATED,
-        SYNCHRONIZED_TOOL
+        WRAPPED_TOOL, MIXED_TOOL, REPEATED_TOOL, REPEATED, MERGED,
+        PARTIAL_HISTORY, STATUS_DETAIL, STATUS_REPAINT,
+        STATUS_EXPAND, SYNCHRONIZED_TOOL
 };
 
 static gboolean
 paired_tools(enum FullScreenUpdate update)
 {
         return update == SHORT_TOOL || update == TWO_LINE_TOOL || update == SINGLE_RESULT ||
-               update == SHORT_RESULT || update == WRAPPED_TOOL || update == MIXED_TOOL;
+               update == SHORT_RESULT || update == WRAPPED_TOOL || update == MIXED_TOOL ||
+               update == REPEATED_TOOL;
+}
+
+static void
+multi_result_frame(GString* frame, enum FullScreenUpdate update, int shift)
+{
+        /* A scroll command only describes the committed history. Repainting
+         * the rest of the screen can move the transcript by a different
+         * amount, including when a status detail sits above the prompt. */
+        if (shift && (update == PARTIAL_HISTORY || update == STATUS_EXPAND))
+                g_string_append(frame, "\033[1;17r\033[3S\033[r");
+        if (shift && (update == STATUS_DETAIL || update == STATUS_REPAINT))
+                g_string_append(frame, "\033[1;17r\033[9S\033[r");
+        for (int row = 1; row <= 26; ++row) {
+                int const line = row + shift;
+                g_string_append_printf(frame, "\033[%d;1H\033[2K", row);
+                if (line == 14)
+                        g_string_append(frame, GREEN);
+                if (line == 19 || ((update == PARTIAL_HISTORY || update == STATUS_EXPAND) && row == 19))
+                        g_string_append(frame, RED);
+                if (update == STATUS_EXPAND && shift && row == 1)
+                        g_string_append(frame, "edited first line");
+                else if (line < 18)
+                        g_string_append_printf(frame, "history %d", line);
+                else if (line == 19)
+                        g_string_append(frame, shift ? "• Ran first" : "• Running second");
+                else if (line > 19 && line <= 26)
+                        g_string_append_printf(frame, "      │ %s %d", shift ? "result" : "preview", line);
+                else if (line == 28)
+                        g_string_append(frame, "    • Ran second");
+                else if (line > 28 && line < 33)
+                        g_string_append_printf(frame, "      │ result %d", line);
+                else if (line > 33)
+                        g_string_append_printf(frame, "    output %d", line);
+        }
+        if (update == STATUS_DETAIL || (update == STATUS_EXPAND && shift))
+                g_string_append(frame, "\033[26;1H\033[J\033[27;1H" BLUE "Waiting\r\n  └ ");
+        else
+                g_string_append(frame, "\033[27;1H\033[J\033[28;1H" BLUE);
+        g_string_append(frame, shift ? "Working now" : "Working");
+        g_string_append(frame, "\033[31;1H> prompt");
+        if (shift && update == STATUS_EXPAND)
+                g_string_append(frame, " edited");
+        g_string_append(frame, "\033[32;1Hmodel usage");
+        if (shift && update == STATUS_REPAINT)
+                g_string_append(frame, " changed");
+        g_string_append(frame, "\033[?25h\033[31;4H");
 }
 
 static void
 full_screen_frame(VteTerminal* terminal, enum FullScreenUpdate update, int shift)
 {
         g_autoptr(GString) frame = g_string_new("\033[?25l");
-        gboolean const tool = paired_tools(update);
+        if (update >= PARTIAL_HISTORY) {
+                multi_result_frame(frame, update, shift);
+                vte_terminal_feed(terminal, frame->str, frame->len);
+                return;
+        }
+        gboolean const tool = paired_tools(update) || update == MERGED;
         gboolean const wrapped = update == SINGLE_RESULT || update == WRAPPED_TOOL || update == MIXED_TOOL;
+        gboolean const merged = update == MERGED && shift;
         /* Vary the preview height independently of the inserted result. */
         int const preview_rows = update == SHORT_TOOL ? 1 : (wrapped || update == SHORT_RESULT ? 3 : 2);
         int const heading = 27 - preview_rows;
@@ -146,12 +200,22 @@ full_screen_frame(VteTerminal* terminal, enum FullScreenUpdate update, int shift
                 }
                 if (line == 14 && update != REPEATED)
                         g_string_append(frame, GREEN);
-                if (line == heading || (tool && row == heading))
+                if (line == heading || (tool && row == heading && !merged))
                         g_string_append(frame, RED);
                 if (line < heading - 1 && !(line == heading - 2 && update == EDITED_WRAP))
                         g_string_append_printf(frame, "history %d", line);
+                else if (line == heading && shift && update == REPEATED_TOOL)
+                        /* The running command stays identical beneath a
+                         * new paragraph which has no matching list marker. */
+                        g_string_append(frame, "New paragraph");
                 else if (line == heading && tool && shift)
                         g_string_append(frame, update == MIXED_TOOL ? "• Explored" : "• Ran first");
+                else if (merged && line > heading) {
+                        if (row == 21)
+                                g_string_append(frame, "    • Ran second");
+                        else if (row != 20 && row < 26)
+                                g_string_append_printf(frame, "      └ result %d", row);
+                }
                 else if (row == heading && tool)
                         g_string_append(frame, update == MIXED_TOOL && !shift ? "• Running first" : "• Running second");
                 else if (row > heading && tool)
@@ -164,6 +228,13 @@ full_screen_frame(VteTerminal* terminal, enum FullScreenUpdate update, int shift
                         else
                                 g_string_append_printf(frame, "answer %d", line);
                 }
+        }
+        if (merged) {
+                /* The completed command wraps onto one fewer line. */
+                g_string_append(frame, "\033[27;1H\033[J" BLUE "Working now\033[30;1H> prompt"
+                                "\033[31;1Hmodel usage\033[?25h\033[30;4H");
+                vte_terminal_feed(terminal, frame->str, frame->len);
+                return;
         }
         if (tool)
                 g_string_append(frame, "\033[27;1H\033[J\033[28;1H" BLUE "Working\033[31;1H> prompt");
@@ -187,7 +258,10 @@ check_full_screen(gconstpointer data)
         static int const displacements[] = {
                 [WRAP] = 1, [EDITED_WRAP] = 1, [SHORT_TOOL] = 5, [TWO_LINE_TOOL] = 5,
                 [SINGLE_RESULT] = 2, [SHORT_RESULT] = 3, [WRAPPED_TOOL] = 5, [MIXED_TOOL] = 3,
-                [REPEATED] = 3,
+                [REPEATED_TOOL] = 5,
+                [REPEATED] = 3, [MERGED] = 8,
+                [PARTIAL_HISTORY] = 9, [STATUS_DETAIL] = 9, [STATUS_REPAINT] = 9,
+                [STATUS_EXPAND] = 9
         };
         int const rows = displacements[update];
         gint64 const deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
@@ -221,10 +295,13 @@ check_full_screen(gconstpointer data)
                         }
                         continue;
                 }
-                g_assert_cmpint(blue, ==, footer);
+                if ((update == MERGED || update == STATUS_EXPAND) && (green != history || blue != footer))
+                        g_assert_cmpint(blue, ==, footer - height);
+                else
+                        g_assert_cmpint(blue, ==, footer);
                 g_assert_cmpint(green, >=, 0);
                 g_assert_cmpint(red - green, ==, preview - history);
-                if (paired_tools(update)) {
+                if (paired_tools(update) || update == PARTIAL_HISTORY || update == STATUS_EXPAND) {
                         /* The second heading must follow the first at a
                          * constant distance as it enters above the spinner. */
                         int pixels = 0;
@@ -339,7 +416,13 @@ main(int argc, char** argv)
         g_test_add_data_func("/live-scroll/full/short-result", GINT_TO_POINTER(SHORT_RESULT), check_full_screen);
         g_test_add_data_func("/live-scroll/full/wrapped-tool", GINT_TO_POINTER(WRAPPED_TOOL), check_full_screen);
         g_test_add_data_func("/live-scroll/full/mixed-tool", GINT_TO_POINTER(MIXED_TOOL), check_full_screen);
+        g_test_add_data_func("/live-scroll/full/repeated-tool", GINT_TO_POINTER(REPEATED_TOOL), check_full_screen);
         g_test_add_data_func("/live-scroll/full/repeated", GINT_TO_POINTER(REPEATED), check_full_screen);
+        g_test_add_data_func("/live-scroll/full/merged", GINT_TO_POINTER(MERGED), check_full_screen);
+        g_test_add_data_func("/live-scroll/full/partial-history", GINT_TO_POINTER(PARTIAL_HISTORY), check_full_screen);
+        g_test_add_data_func("/live-scroll/full/status-detail", GINT_TO_POINTER(STATUS_DETAIL), check_full_screen);
+        g_test_add_data_func("/live-scroll/full/status-repaint", GINT_TO_POINTER(STATUS_REPAINT), check_full_screen);
+        g_test_add_data_func("/live-scroll/full/status-expand", GINT_TO_POINTER(STATUS_EXPAND), check_full_screen);
         g_test_add_data_func("/live-scroll/sync/tool", GINT_TO_POINTER(SYNCHRONIZED_TOOL), check_full_screen);
         g_test_add_data_func("/live-scroll/sync/no-animation", GINT_TO_POINTER(PLAIN), check_sync_output);
         g_test_add_data_func("/live-scroll/sync/timeout", GINT_TO_POINTER(TIMED_OUT), check_sync_output);
