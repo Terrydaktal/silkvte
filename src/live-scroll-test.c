@@ -245,7 +245,7 @@ check_moving_footer(void)
 enum FullScreenUpdate {
         WRAP, EDITED_WRAP, SHORT_TOOL, TWO_LINE_TOOL, SINGLE_RESULT, SHORT_RESULT,
         WRAPPED_TOOL, MIXED_TOOL, REPEATED_TOOL, REPEATED, MERGED,
-        PARTIAL_HISTORY, STATUS_DETAIL, STATUS_REPAINT,
+        MULTI_RESULT, MULTI_INSERT, MULTI_APPEND, PARTIAL_HISTORY, STATUS_DETAIL, STATUS_REPAINT,
         STATUS_EXPAND, SYNCHRONIZED_TOOL
 };
 
@@ -260,6 +260,11 @@ paired_tools(enum FullScreenUpdate update)
 static void
 multi_result_frame(GString* frame, enum FullScreenUpdate update, int shift)
 {
+        /* A second result replaces the preview with two commands and
+         * plain output in one redraw. A multiplexer can also include a
+         * reverse index for the live area before repainting the history. */
+        if (shift && update == MULTI_INSERT)
+                g_string_append(frame, "\033[17;r\033[17;1H\033[9T\033[r");
         /* A scroll command only describes the committed history. Repainting
          * the rest of the screen can move the transcript by a different
          * amount, including when a status detail sits above the prompt. */
@@ -288,6 +293,10 @@ multi_result_frame(GString* frame, enum FullScreenUpdate update, int shift)
                         g_string_append_printf(frame, "      │ result %d", line);
                 else if (line > 33)
                         g_string_append_printf(frame, "    output %d", line);
+                /* The old preview and its replacement occupy the same
+                 * moving rows. Track their colours away from the text. */
+                if (line == 19 || line == 26)
+                        g_string_append(frame, shift ? "\033[30G" GREEN : "\033[30G" RED);
         }
         if (update == STATUS_DETAIL || (update == STATUS_EXPAND && shift))
                 g_string_append(frame, "\033[26;1H\033[J\033[27;1H" BLUE "Waiting\r\n  └ ");
@@ -307,7 +316,7 @@ static void
 full_screen_frame(VteTerminal* terminal, enum FullScreenUpdate update, int shift)
 {
         g_autoptr(GString) frame = g_string_new("\033[?25l");
-        if (update >= PARTIAL_HISTORY) {
+        if (update >= MULTI_RESULT) {
                 multi_result_frame(frame, update, shift);
                 vte_terminal_feed(terminal, frame->str, frame->len);
                 return;
@@ -393,6 +402,7 @@ check_full_screen(gconstpointer data)
                 [SINGLE_RESULT] = 2, [SHORT_RESULT] = 3, [WRAPPED_TOOL] = 5, [MIXED_TOOL] = 3,
                 [REPEATED_TOOL] = 5,
                 [REPEATED] = 3, [MERGED] = 8,
+                [MULTI_RESULT] = 9, [MULTI_INSERT] = 9, [MULTI_APPEND] = 10,
                 [PARTIAL_HISTORY] = 9, [STATUS_DETAIL] = 9, [STATUS_REPAINT] = 9,
                 [STATUS_EXPAND] = 9
         };
@@ -400,7 +410,7 @@ check_full_screen(gconstpointer data)
         gint64 const deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
         gint64 resume = 0;
         int history = -1, preview = -1, footer = -1, distance = 0;
-        gboolean intermediate = FALSE;
+        gboolean intermediate = FALSE, progressive = FALSE;
         full_screen_frame(terminal, update, 0);
         while (g_get_monotonic_time() < deadline) {
                 if (!g_main_context_iteration(NULL, FALSE)) {
@@ -424,7 +434,7 @@ check_full_screen(gconstpointer data)
                                 gtk_widget_queue_draw(GTK_WIDGET(terminal));
                                 resume = g_get_monotonic_time() + 100 * G_TIME_SPAN_MILLISECOND;
                         } else {
-                                full_screen_frame(terminal, update, rows);
+                                full_screen_frame(terminal, update, update == MULTI_APPEND ? rows - 1 : rows);
                         }
                         continue;
                 }
@@ -434,6 +444,26 @@ check_full_screen(gconstpointer data)
                         g_assert_cmpint(blue, ==, footer);
                 g_assert_cmpint(green, >=, 0);
                 g_assert_cmpint(red - green, ==, preview - history);
+                if (update == MULTI_RESULT || update == MULTI_INSERT || update == MULTI_APPEND) {
+                        g_autoptr(GdkPixbuf) marks = pixel_strip(window, 31 * vte_terminal_get_char_width(terminal));
+                        int const stride = gdk_pixbuf_get_rowstride(marks);
+                        const guchar* first = gdk_pixbuf_read_pixels(marks) + (red + height / 2) * stride;
+                        const guchar* last = first + 7 * height * stride;
+                        if (green == history)
+                                g_assert_cmpint(first[0], ==, 255);
+                        g_assert_cmpint(first[1], >=, last[1]);
+                        /* Append just as the first line switches. The bottom
+                         * of the preview must keep moving in its old colour. */
+                        if (update == MULTI_APPEND && !progressive && first[1] > last[1])
+                                full_screen_frame(terminal, update, rows);
+                        if (history - green < 2 * height)
+                                g_assert_cmpint(last[0], ==, 255);
+                        progressive |= first[1] > last[1];
+                        if (history - green == rows * height) {
+                                g_assert_true(progressive);
+                                g_assert_cmpint(last[1], ==, 255);
+                        }
+                }
                 if (paired_tools(update) || update == PARTIAL_HISTORY || update == STATUS_EXPAND) {
                         /* The second heading must follow the first at a
                          * constant distance as it enters above the spinner. */
@@ -558,6 +588,9 @@ main(int argc, char** argv)
         g_test_add_data_func("/live-scroll/full/repeated-tool", GINT_TO_POINTER(REPEATED_TOOL), check_full_screen);
         g_test_add_data_func("/live-scroll/full/repeated", GINT_TO_POINTER(REPEATED), check_full_screen);
         g_test_add_data_func("/live-scroll/full/merged", GINT_TO_POINTER(MERGED), check_full_screen);
+        g_test_add_data_func("/live-scroll/full/multi-result", GINT_TO_POINTER(MULTI_RESULT), check_full_screen);
+        g_test_add_data_func("/live-scroll/full/multi-insert", GINT_TO_POINTER(MULTI_INSERT), check_full_screen);
+        g_test_add_data_func("/live-scroll/full/multi-append", GINT_TO_POINTER(MULTI_APPEND), check_full_screen);
         g_test_add_data_func("/live-scroll/full/partial-history", GINT_TO_POINTER(PARTIAL_HISTORY), check_full_screen);
         g_test_add_data_func("/live-scroll/full/status-detail", GINT_TO_POINTER(STATUS_DETAIL), check_full_screen);
         g_test_add_data_func("/live-scroll/full/status-repaint", GINT_TO_POINTER(STATUS_REPAINT), check_full_screen);

@@ -756,6 +756,7 @@ public:
                 bool wheel{};
                 bool redraw{};
                 int padding_rows{};
+                int replaced_rows{};
         };
         using RepaintRows = std::array<uint64_t, 256>;
         struct LiveScrollAnimation {
@@ -773,6 +774,11 @@ public:
                 int reveal_rows{};
                 int padding_rows{};
                 std::array<uint8_t, std::tuple_size_v<RepaintRows>> fade_steps{};
+                struct {
+                        vte::Freeable<cairo_surface_t> image;
+                        int initial_offset{};
+                        int appended{}; // extra travel queued during the reveal
+                } preview{};
 
                 /* The padding below the last line is available for drawing
                  * only. Keep it out of displacement and momentum calculations. */

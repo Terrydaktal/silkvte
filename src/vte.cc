@@ -10784,6 +10784,26 @@ Terminal::resolve_output_scroll() noexcept
                 }
                 return 0;
         };
+        auto const prepare_reveal = [&] {
+                pending.padding_rows = padding_rows(move.bottom);
+                if (!fixed_activity || move.bottom != last_output || pending.padding_rows != 1)
+                        return;
+
+                /* Compare the last visible block in transcript coordinates.
+                 * An append leaves it intact. A result can replace several
+                 * of its lines before any new rows enter from below. */
+                int changed = 0;
+                int first = last_output;
+                for (int row = last_output; row >= move.amount && before[row]; --row) {
+                        auto const replacement = after[row - move.amount];
+                        if (replacement && replacement != before[row]) {
+                                first = row;
+                                ++changed;
+                        }
+                }
+                if (changed >= 2)
+                        pending.replaced_rows = last_output + 1 - first;
+        };
         if (!move.amount && !pending.amount && fixed_activity && scrolling_up && previous_bottom < last_output) {
                 /* A delayed repaint can fill the live area after the history
                  * has started scrolling. Extend the existing trajectory. */
@@ -10841,7 +10861,7 @@ Terminal::resolve_output_scroll() noexcept
                 pending.redraw = true;
                 if (move.top == 0 && move.amount > 0 &&
                     (page || fixed_footer(before, after, m_row_count, move.bottom)))
-                        pending.padding_rows = padding_rows(move.bottom);
+                        prepare_reveal();
                 return true;
         }
 
@@ -10865,7 +10885,7 @@ Terminal::resolve_output_scroll() noexcept
             rect.y == m_border.top && rect.height >= (m_row_count - 1) * m_cell_height + 1 &&
             fixed_footer(before, after, m_row_count, move.bottom)) {
                 pending.clipped_height = (move.bottom + 1) * m_cell_height;
-                pending.padding_rows = padding_rows(move.bottom);
+                prepare_reveal();
         }
         return true;
 }
@@ -11107,6 +11127,27 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
                         cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
                         cairo_clip(cr);
                 };
+                /* Switch whole lines from the old preview to the result,
+                 * in order, during the first third of the page's travel.
+                 * Both versions use the same moving baseline. Never blend
+                 * two sets of glyphs over one another. */
+                auto const& preview = animation.preview;
+                if (preview.image) {
+                        auto const travel = preview.initial_offset + preview.appended - pixel_offset;
+                        auto const rows = cairo_image_surface_get_height(preview.image.get()) / cell;
+                        auto const shown = int(std::lround(3. * rows * travel / preview.initial_offset));
+                        if (shown < rows) {
+                                auto const end = transcript_end + double(preview.initial_offset % cell - travel) / scale;
+                                auto const remaining_height = (rows - shown) * height;
+                                cairo_save(cr);
+                                cairo_rectangle(cr, rect.x, end - remaining_height, rect.width, remaining_height);
+                                cairo_clip(cr);
+                                cairo_set_source_surface(cr, preview.image.get(), rect.x, end - rows * height);
+                                cairo_paint(cr);
+                                cairo_restore(cr);
+                                exclude(end - remaining_height, remaining_height);
+                        }
+                }
                 auto const first = std::max(0, pixel_offset / cell - padding);
                 /* Fast multi-line results can travel more than the usual
                  * fade in one refresh. Give the leading rows more travel,
@@ -11213,8 +11254,31 @@ Terminal::prepare_live_reveal(LiveScrollAnimation& next, LiveScrollOperation con
                 return;
 
         if (offset) {
+                /* Preserve both the entering rows and the visible preview
+                 * when another append extends the scroll mid-reveal. */
                 auto const count = std::min(offset / cell + 2, repaint_max_rows - next.reveal_rows);
                 std::copy_n(previous.fade_steps.begin(), count, next.fade_steps.begin() + next.reveal_rows);
+                auto const& preview = previous.preview;
+                if (preview.image && 3 * (preview.initial_offset + preview.appended - offset) < preview.initial_offset) {
+                        next.preview = std::move(previous.preview);
+                        next.preview.appended += next.strip_offset - offset;
+                        return;
+                }
+        }
+
+        /* Keep only the part of the old preview already visible above
+         * the activity line, sampled at the outgoing edge's frame time. */
+        auto const rows = pending.replaced_rows - offset / cell;
+        if (rows <= 0)
+                return;
+        auto const height = rows * geometry.cell_height;
+        next.preview.image = make_live_surface(rect.width, height, geometry.scale);
+        if (next.preview.image) {
+                next.preview.initial_offset = next.strip_offset;
+                auto const top = rect.y + rect.height - height + double(offset % cell) / geometry.scale;
+                auto cr = vte::take_freeable(cairo_create(next.preview.image.get()));
+                cairo_translate(cr.get(), -rect.x, -top);
+                paint_live_scroll_frame(cr.get(), offset, CAIRO_OPERATOR_SOURCE);
         }
 }
 
