@@ -64,17 +64,24 @@ pixel_strip(GtkWidget* window, int x)
 }
 
 static void
-check_reverse_index(void)
+check_insert(gconstpointer data)
 {
+        gboolean commit = GPOINTER_TO_INT(data) != 0;
+        gboolean synchronized = GPOINTER_TO_INT(data) == 4;
+        gboolean split = GPOINTER_TO_INT(data) == 2 || synchronized;
+        gboolean paragraph = GPOINTER_TO_INT(data) == 3;
+        gint64 resume = 0;
         VteTerminal* terminal = VTE_TERMINAL(vte_terminal_new());
         GtkWidget* window = make_window(terminal);
         int const height = cell_height_pixels(terminal);
         int const x = 2 * vte_terminal_get_char_width(terminal);
-        int const travel = 4 * height;
+        int const travel = (commit ? 2 : 4) * height;
         int answer = -1, prompt = -1, distance = 0;
         gboolean sent = FALSE, intermediate = FALSE;
         gint64 const deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
-        vte_terminal_feed(terminal, ANSWER "\033[12;1H" PROMPT "\r\ninterrupt\033[12;7H", -1);
+        vte_terminal_feed(terminal, paragraph ?
+                          "\033[6;1Hmessage\033[9;1H" RED "Paragraph\033[12;1H" PROMPT "\033[12;7H" :
+                          ANSWER "\033[12;1H" PROMPT "\r\ninterrupt\033[12;7H", -1);
 
         while (distance < travel && g_get_monotonic_time() < deadline) {
                 if (!g_main_context_iteration(NULL, FALSE)) {
@@ -89,13 +96,49 @@ check_reverse_index(void)
                                 continue;
                         answer = red;
                         prompt = blue;
+                        if (split) {
+                                /* Codex can clear the preview a paint before
+                                 * writing the exact same text to history. */
+                                if (synchronized)
+                                        vte_terminal_feed(terminal, "\033[?2026h", -1);
+                                vte_terminal_feed(terminal, "\033[6;1H\033[J\033[8;1H" PROMPT
+                                                  "\r\ninterrupt\033[8;7H", -1);
+                                if (synchronized)
+                                        vte_terminal_feed(terminal, "\033[?2026l", -1);
+                                resume = g_get_monotonic_time() + 25 * G_TIME_SPAN_MILLISECOND;
+                                continue;
+                        }
+                }
+                if (resume) {
+                        g_assert_cmpint(red, ==, answer);
+                        g_assert_cmpint(blue, ==, prompt);
+                        if (g_get_monotonic_time() < resume)
+                                continue;
+                        resume = 0;
                 }
                 if (!sent) {
-                        vte_terminal_feed(terminal, INSERT, -1);
+                        if (paragraph) {
+                                /* The last line was visible before the activity
+                                 * indicator arrived. It must stay visible. */
+                                vte_terminal_feed(terminal, "\033[?2026h\033[8;r\033[8;1H\033[2T\033[r"
+                                                  "\033[8;1H\033[J\033[9;1H" RED "Paragraph\033[11;1HWorking"
+                                                  "\033[14;1H" PROMPT "\033[14;7H\033[?2026l", -1);
+                                sent = TRUE;
+                                continue;
+                        }
+                        /* Reserve four rows, rewrite the preview in place,
+                         * remove the shortcut and move the prompt by two. */
+                        if (synchronized)
+                                vte_terminal_feed(terminal, "\033[?2026h", -1);
+                        vte_terminal_feed(terminal, commit ?
+                                          INSERT "\033[6;1H\033[J" ANSWER "\033[11;1HWorking"
+                                          "\033[14;1H" PROMPT "\033[14;7H" : INSERT, -1);
+                        if (synchronized)
+                                vte_terminal_feed(terminal, "\033[?2026l", -1);
                         sent = TRUE;
                         continue;
                 }
-                g_assert_cmpint(red, ==, answer + (blue - prompt));
+                g_assert_cmpint(red, ==, answer + (commit ? 0 : blue - prompt));
                 g_assert_cmpint(blue - prompt, >=, distance);
                 g_assert_cmpint(blue - prompt, <=, travel);
                 distance = blue - prompt;
@@ -244,7 +287,7 @@ check_moving_footer(void)
  * travel with the green history marker right up to the fixed blue footer. */
 enum FullScreenUpdate {
         WRAP, EDITED_WRAP, SHORT_TOOL, TWO_LINE_TOOL, SINGLE_RESULT, SHORT_RESULT,
-        WRAPPED_TOOL, MIXED_TOOL, REPEATED_TOOL, REPEATED, MERGED,
+        WRAPPED_TOOL, MIXED_TOOL, REPEATED_TOOL, SPLIT_ANSWER, REWRITE, REPEATED, MERGED,
         MULTI_RESULT, MULTI_INSERT, MULTI_APPEND, PARTIAL_HISTORY, STATUS_DETAIL, STATUS_REPAINT,
         STATUS_EXPAND, SYNCHRONIZED_TOOL
 };
@@ -329,8 +372,10 @@ full_screen_frame(VteTerminal* terminal, enum FullScreenUpdate update, int shift
         int const heading = 27 - preview_rows;
         if (shift && (update == WRAP || update == SHORT_TOOL || update == SHORT_RESULT))
                 g_string_append_printf(frame, "\033[1;%dr\033[%dS\033[r", heading - 2, shift);
+        if (shift && update == REWRITE)
+                g_string_append(frame, "\033[24;r\033[24;1H\033M\033M\033M\033[r");
         for (int row = 1; row <= 26; ++row) {
-                int const line = row + shift;
+                int const line = row + (update == REWRITE ? 0 : shift);
                 g_string_append_printf(frame, "\033[%d;1H\033[2K", row);
                 if (update == REPEATED && line <= 6) {
                         /* Two identical headings can mask a three-row
@@ -364,8 +409,10 @@ full_screen_frame(VteTerminal* terminal, enum FullScreenUpdate update, int shift
                         g_string_append(frame, wrapped ? "      │ continuation" : "      └ preview");
                 else if (line > heading && tool && shift && row < heading - 1)
                         g_string_append_printf(frame, "      └ result %d", row);
-                else if (!tool && line >= heading) {
-                        if (update == EDITED_WRAP && !shift)
+                else if (!tool && line >= heading && !(update == SPLIT_ANSWER && line == 27)) {
+                        if (update == REWRITE && shift)
+                                g_string_append_printf(frame, "completed %d", line);
+                        else if (update == EDITED_WRAP && !shift)
                                 g_string_append_printf(frame, "partial %d", line);
                         else
                                 g_string_append_printf(frame, "answer %d", line);
@@ -383,6 +430,8 @@ full_screen_frame(VteTerminal* terminal, enum FullScreenUpdate update, int shift
         else
                 g_string_append(frame, "\033[27;1H\033[J\033[29;1H" BLUE "> prompt");
         g_string_append(frame, "\033[32;1H");
+        if (update == REWRITE)
+                g_string_append(frame, shift ? GREEN : "    ");
         g_string_append(frame, "model usage\033[?25h");
         g_string_append(frame, tool ? "\033[31;4H" : "\033[29;8H");
         vte_terminal_feed(terminal, frame->str, frame->len);
@@ -401,7 +450,7 @@ check_full_screen(gconstpointer data)
                 [WRAP] = 1, [EDITED_WRAP] = 1, [SHORT_TOOL] = 5, [TWO_LINE_TOOL] = 5,
                 [SINGLE_RESULT] = 2, [SHORT_RESULT] = 3, [WRAPPED_TOOL] = 5, [MIXED_TOOL] = 3,
                 [REPEATED_TOOL] = 5,
-                [REPEATED] = 3, [MERGED] = 8,
+                [SPLIT_ANSWER] = 2, [REWRITE] = 1, [REPEATED] = 3, [MERGED] = 8,
                 [MULTI_RESULT] = 9, [MULTI_INSERT] = 9, [MULTI_APPEND] = 10,
                 [PARTIAL_HISTORY] = 9, [STATUS_DETAIL] = 9, [STATUS_REPAINT] = 9,
                 [STATUS_EXPAND] = 9
@@ -410,7 +459,7 @@ check_full_screen(gconstpointer data)
         gint64 const deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
         gint64 resume = 0;
         int history = -1, preview = -1, footer = -1, distance = 0;
-        gboolean intermediate = FALSE, progressive = FALSE;
+        gboolean intermediate = FALSE, rewritten = FALSE, progressive = FALSE;
         full_screen_frame(terminal, update, 0);
         while (g_get_monotonic_time() < deadline) {
                 if (!g_main_context_iteration(NULL, FALSE)) {
@@ -433,6 +482,9 @@ check_full_screen(gconstpointer data)
                                 vte_terminal_feed(terminal, "\033[?2026h\033[24;1H\033[2K• Running second", -1);
                                 gtk_widget_queue_draw(GTK_WIDGET(terminal));
                                 resume = g_get_monotonic_time() + 100 * G_TIME_SPAN_MILLISECOND;
+                        } else if (update == SPLIT_ANSWER) {
+                                vte_terminal_feed(terminal, "\033[25;1H\033[2K\033[26;1H\033[2Kanswer 28\033[29;8H", -1);
+                                resume = g_get_monotonic_time() + 25 * G_TIME_SPAN_MILLISECOND;
                         } else {
                                 full_screen_frame(terminal, update, update == MULTI_APPEND ? rows - 1 : rows);
                         }
@@ -486,6 +538,16 @@ check_full_screen(gconstpointer data)
                                 vte_terminal_feed(terminal, "\033[?2026l", -1);
                         resume = 0;
                 }
+                if (update == REWRITE) {
+                        g_assert_cmpint(green, ==, history);
+                        const guchar* usage = gdk_pixbuf_read_pixels(strip) +
+                                (footer + 3 * height) * gdk_pixbuf_get_rowstride(strip);
+                        if (usage[1] == 255 && !usage[0] && !usage[2]) {
+                                rewritten = TRUE;
+                                break;
+                        }
+                        continue;
+                }
                 g_assert_cmpint(history - green, >=, distance);
                 distance = history - green;
                 intermediate |= distance % height != 0;
@@ -493,8 +555,12 @@ check_full_screen(gconstpointer data)
                         break;
         }
         g_assert_cmpint(history, >=, 0);
-        g_assert_cmpint(distance, ==, rows * height);
-        g_assert_true(intermediate);
+        if (update == REWRITE) {
+                g_assert_true(rewritten);
+        } else {
+                g_assert_cmpint(distance, ==, rows * height);
+                g_assert_true(intermediate);
+        }
         gtk_widget_destroy(window);
 }
 
@@ -571,7 +637,11 @@ main(int argc, char** argv)
         g_test_init(&argc, &argv, NULL);
         if (!gtk_init_check(&argc, &argv))
                 return 77;
-        g_test_add_func("/live-scroll/reverse-index", check_reverse_index);
+        g_test_add_data_func("/live-scroll/inline-commit", GINT_TO_POINTER(TRUE), check_insert);
+        g_test_add_data_func("/live-scroll/split-commit", GINT_TO_POINTER(2), check_insert);
+        g_test_add_data_func("/live-scroll/insert/paragraph", GINT_TO_POINTER(3), check_insert);
+        g_test_add_data_func("/live-scroll/insert/sync-commit", GINT_TO_POINTER(4), check_insert);
+        g_test_add_data_func("/live-scroll/reverse-index", GINT_TO_POINTER(FALSE), check_insert);
         g_test_add_data_func("/live-scroll/stream/wrap", GINT_TO_POINTER(1), check_stream);
         g_test_add_data_func("/live-scroll/stream/paragraph", GINT_TO_POINTER(2), check_stream);
         g_test_add_data_func("/live-scroll/stream/repaint", GINT_TO_POINTER(-2), check_stream);
@@ -586,6 +656,8 @@ main(int argc, char** argv)
         g_test_add_data_func("/live-scroll/full/wrapped-tool", GINT_TO_POINTER(WRAPPED_TOOL), check_full_screen);
         g_test_add_data_func("/live-scroll/full/mixed-tool", GINT_TO_POINTER(MIXED_TOOL), check_full_screen);
         g_test_add_data_func("/live-scroll/full/repeated-tool", GINT_TO_POINTER(REPEATED_TOOL), check_full_screen);
+        g_test_add_data_func("/live-scroll/full/split-answer", GINT_TO_POINTER(SPLIT_ANSWER), check_full_screen);
+        g_test_add_data_func("/live-scroll/full/rewrite", GINT_TO_POINTER(REWRITE), check_full_screen);
         g_test_add_data_func("/live-scroll/full/repeated", GINT_TO_POINTER(REPEATED), check_full_screen);
         g_test_add_data_func("/live-scroll/full/merged", GINT_TO_POINTER(MERGED), check_full_screen);
         g_test_add_data_func("/live-scroll/full/multi-result", GINT_TO_POINTER(MULTI_RESULT), check_full_screen);

@@ -4395,6 +4395,29 @@ matches_insert_shift(RepaintRows const& before, RepaintRows const& after,
         return false;
 }
 
+/* With room below its prompt, an inline TUI can reserve rows with reverse
+ * index and then write the streamed preview back into those very rows.
+ * A glyph row that stayed put instead of moving with the insert must not
+ * slide in again. Measure the prompt's actual travel below the preview. */
+std::optional<int>
+repainted_insert_shift(RepaintRows const& before, RepaintRows const& after,
+                       int rows, int top, int count) noexcept
+{
+        auto const end = top + count;
+        for (int row = top; row < end; ++row) {
+                if (!before[row] || before[row] != after[row] ||
+                    (row + count < rows && before[row] == after[row + count]))
+                        continue;
+
+                /* If there is no reliable match, just paint the new layout. */
+                for (int shift = 0; shift <= count && end + shift < rows; ++shift)
+                        if (matches_insert_shift(before, after, rows, end, shift))
+                                return shift;
+                return 0;
+        }
+        return {};
+}
+
 /* Inline prompts can briefly move up while an application removes a
  * streaming preview and commits it to history. Recognise the same prompt
  * and status text above newly empty rows at the bottom of the window. */
@@ -4402,6 +4425,10 @@ bool
 prompt_repositioned(RepaintRows const& before, RepaintRows const& after,
                     int rows, int cursor) noexcept
 {
+        /* During startup a preview can be removed and committed in
+         * separate paints well above the last physical row. */
+        while (rows > 0 && !before[rows - 1] && !after[rows - 1])
+                --rows;
         if (cursor < rows / 2 || cursor >= rows - 2 || !after[cursor] ||
             !before[rows - 1] || after[rows - 1])
                 return false;
@@ -10629,9 +10656,11 @@ Terminal::set_repaint_deadline(int64_t deadline) noexcept
 }
 
 bool
-Terminal::defer_live_repaint(unsigned milliseconds) noexcept
+Terminal::defer_live_repaint(unsigned milliseconds, bool preview_removed) noexcept
 {
-        if (m_sync_complete)
+        // A complete frame rules out a split write. The application itself
+        // can still remove a preview in one frame and commit it in the next.
+        if (m_sync_complete && !preview_removed)
                 return false;
         auto const now = g_get_monotonic_time();
         if (!m_repaint_deadline)
@@ -10715,8 +10744,15 @@ Terminal::resolve_output_scroll() noexcept
         auto const cursor_row = int(m_screen->cursor.row - m_screen->insert_delta);
         auto const cursor = m_modes_private.DEC_TEXT_CURSOR() ? cursor_row : -1;
         auto const prompt_moved_up = cursor >= 0 && prompt_repositioned(before, after, m_row_count, cursor);
-        if (prompt_moved_up && defer_live_repaint(60))
-                return false;
+        if (prompt_moved_up) {
+                /* Only coalesce explicit frames when a prompt rises into
+                 * text it just cleared while there is still room below it.
+                 * Compare the commit to the last visible preview. */
+                auto const removed = m_sync_complete && !before[m_row_count - 1] && cursor >= 2 &&
+                        before[cursor - 1] && !after[cursor - 1] && !after[cursor - 2];
+                if (defer_live_repaint(removed ? 40 : 60, removed))
+                        return false;
+        }
 
         auto const scrolling_up = previous.strip_offset > 0 && !previous.wheel_duration &&
                 previous.rect.y == m_border.top && previous.rect.width == m_column_count * m_cell_width;
@@ -10740,6 +10776,18 @@ Terminal::resolve_output_scroll() noexcept
          * the newly empty last row distinguish this from a new paragraph. */
         auto const raised_activity = prompt_moved_up && raised_prompt && tail >= 2 &&
                 before[tail + 1] && before[tail - 1] && after[tail] && !after[tail - 1] && after[tail - 2];
+        if (fixed_prompt && !move.amount && !pending.amount && before[tail] && before[tail] != after[tail]) {
+                /* An application can clear the old paragraph and write the
+                 * next fragment a paint before committing the old one. Only
+                 * hold a deletion, never an ordinary edit of the last line. */
+                auto first = tail;
+                while (first > 0 && before[first - 1] && !after[first - 1])
+                        --first;
+                if ((first < tail || !after[tail]) &&
+                    std::equal(before.begin(), before.begin() + first, after.begin()) &&
+                    defer_live_repaint(40))
+                        return false;
+        }
         auto const last_output = fixed_activity ? activity - 2 : raised_activity ? tail - 2 : tail;
         if (move.amount && !move.top && raised_activity && move.bottom == tail)
                 move.bottom = last_output;
@@ -10865,7 +10913,11 @@ Terminal::resolve_output_scroll() noexcept
                 return true;
         }
 
-        if (lower_insert && (scrolling_up || prompt_moved_up)) {
+        /* Committing a preview can reserve and then overwrite all of its
+         * lines. An anchored prompt below those lines rules out an actual
+         * downward scroll even when none of the revised text matches. */
+        auto const anchored = fixed_prompt && cursor >= (rect.y - m_border.top) / m_cell_height - pending.amount;
+        if (lower_insert && (scrolling_up || prompt_moved_up || anchored)) {
                 /* If the composer is redrawn separately, let the transcript
                  * finish moving. Never trade its pending offset for a small
                  * opposite movement below the unchanged history. */
@@ -10876,6 +10928,17 @@ Terminal::resolve_output_scroll() noexcept
                         m_live_scroll_pending_invalid = false;
                 }
                 return true;
+        }
+
+        if (lower_insert && !m_live_scroll_pending_invalid) {
+                auto const top = (rect.y - m_border.top) / m_cell_height;
+                auto const count = -pending.amount;
+                if (auto shift = repainted_insert_shift(before, after, m_row_count, top, count)) {
+                        pending = {};
+                        if (*shift)
+                                queue_live_scroll(top + count, m_row_count - 1, 0, m_column_count - 1, -*shift);
+                        return true;
+                }
         }
 
         /* A whole-screen scroll followed by a fixed footer repaint can

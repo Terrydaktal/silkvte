@@ -1243,7 +1243,7 @@ public:
         void note_reported_wheel(int direction, unsigned reports) noexcept;
         bool wait_for_repaint(int boundary, int amount) noexcept;
         void set_repaint_deadline(int64_t deadline) noexcept;
-        bool defer_live_repaint(unsigned milliseconds) noexcept;
+        bool defer_live_repaint(unsigned milliseconds, bool preview_removed = false) noexcept;
         bool resolve_reported_wheel() noexcept;
         bool resolve_output_scroll() noexcept;
         void request_live_scroll_tick() noexcept;
