@@ -4038,8 +4038,12 @@ RepaintRows
 repaint_rows(Terminal const& terminal,
              vte::grid::row_t origin,
              int rows,
-             int columns)
+             int columns,
+             RepaintRows* with_marker = nullptr)
 {
+        auto const append = [](uint64_t hash, uint64_t glyph, int col) {
+                return (hash ^ (glyph << 32 | uint32_t(col))) * 1099511628211ULL;
+        };
         auto fingerprints = RepaintRows{};
         for (int row = 0; row < rows; ++row) {
                 auto const data = terminal.find_row_data(origin + row);
@@ -4052,11 +4056,24 @@ repaint_rows(Terminal const& terminal,
                         if (cell.c <= ' ' || cell.attr.fragment() || cell.attr.invisible())
                                 continue;
 
-                        hash = (hash ^ (uint64_t(cell.c) << 32 | uint32_t(col))) * 1099511628211ULL;
+                        /* tmux copy mode can overwrite the last cell of a
+                         * full line with '$'. Keep the actual row intact. */
+                        if (with_marker && col == columns - 1 && hash && cell.c != '$')
+                                (*with_marker)[row] = append(hash, '$', col);
+                        hash = append(hash, cell.c, col);
                 }
                 fingerprints[row] = hash;
         }
         return fingerprints;
+}
+
+Terminal::WheelFrame
+wheel_frame(Terminal const& terminal)
+{
+        Terminal::WheelFrame frame{};
+        frame.rows = repaint_rows(terminal, terminal.m_screen->insert_delta, terminal.m_row_count,
+                                  terminal.m_column_count, &frame.with_marker);
+        return frame;
 }
 
 struct RepaintScroll {
@@ -4069,13 +4086,13 @@ struct RepaintScroll {
  * a verified overlap. Blank separators alone must never imply a scroll. */
 bool
 has_moving_text(RepaintRows const& before, RepaintRows const& after,
-                int first, int end, int required) noexcept
+                int first, int end, int required, int skip = -1) noexcept
 {
         auto anchors = std::array<uint64_t, repaint_min_distinct_rows>{};
         int distinct = 0;
         for (int row = first; row < end; ++row) {
                 auto const hash = after[row];
-                if (!hash || hash == before[row] ||
+                if (row == skip || !hash || hash == before[row] ||
                     std::find(anchors.begin(), anchors.begin() + distinct, hash) != anchors.begin() + distinct)
                         continue;
                 anchors[distinct++] = hash;
@@ -4090,11 +4107,13 @@ has_moving_text(RepaintRows const& before, RepaintRows const& after,
  * strip is part of the movement even if its last row is blank or repeated.
  * Only exclude rows that actually stayed put outside the overlap. */
 RepaintScroll
-wheel_repaint_scroll(RepaintRows const& before, RepaintRows const& after,
+wheel_repaint_scroll(Terminal::WheelFrame const& before, Terminal::WheelFrame const& after,
                      int rows, int direction) noexcept
 {
-        auto const& old_rows = direction > 0 ? before : after;
-        auto const& new_rows = direction > 0 ? after : before;
+        auto const& old_frame = direction > 0 ? before : after;
+        auto const& new_frame = direction > 0 ? after : before;
+        auto const& old_rows = old_frame.rows;
+        auto const& new_rows = new_frame.rows;
         int first = 0;
         while (first < rows && old_rows[first] == new_rows[first])
                 ++first;
@@ -4102,6 +4121,7 @@ wheel_repaint_scroll(RepaintRows const& before, RepaintRows const& after,
         while (last > first && old_rows[last] == new_rows[last])
                 --last;
 
+        RepaintScroll marker_match{};
         for (int shift = 1; shift < last - first; ++shift) {
                 auto top = first;
                 auto bottom = last;
@@ -4121,15 +4141,29 @@ wheel_repaint_scroll(RepaintRows const& before, RepaintRows const& after,
                         --end;
                 auto const exact = begin == top && end == bottom - shift;
                 auto const required = exact ? 2 : repaint_min_distinct_rows;
-                if (end - begin + 1 < required ||
-                    !std::equal(old_rows.begin() + begin + shift, old_rows.begin() + end + shift + 1,
-                                new_rows.begin() + begin))
+                if (end - begin + 1 < required)
                         continue;
 
-                if (has_moving_text(old_rows, new_rows, begin, end + 1, required))
-                        return {top, bottom, direction * shift};
+                auto const mismatch = std::mismatch(new_rows.begin() + begin, new_rows.begin() + end + 1,
+                                                    old_rows.begin() + begin + shift);
+                auto const row = int(mismatch.first - new_rows.begin());
+                if (row > end) {
+                        if (has_moving_text(old_rows, new_rows, begin, end + 1, required))
+                                return {top, bottom, direction * shift};
+                        continue;
+                }
+
+                /* A marker can appear or disappear. Allow just this one
+                 * substitution, with no edge edits. Require independent
+                 * anchors and prefer an exact match at any other shift. */
+                if (exact && !marker_match.amount && old_rows[row + shift] && new_rows[row] &&
+                    (old_frame.with_marker[row + shift] == new_rows[row] ||
+                     new_frame.with_marker[row] == old_rows[row + shift]) &&
+                    std::equal(mismatch.first + 1, new_rows.begin() + end + 1, mismatch.second + 1) &&
+                    has_moving_text(old_rows, new_rows, begin, end + 1, repaint_min_distinct_rows, row))
+                        marker_match = {top, bottom, direction * shift};
         }
-        return {};
+        return marker_match;
 }
 
 /* A background result can be inserted above a different running command.
@@ -10869,7 +10903,7 @@ Terminal::note_reported_wheel(int direction, unsigned reports) noexcept
         auto& wheel = m_reported_wheel;
         auto const now = g_get_monotonic_time();
         if (!wheel.direction || now > wheel.deadline) {
-                wheel.before = repaint_rows(*this, m_screen->insert_delta, m_row_count, m_column_count);
+                wheel.before = wheel_frame(*this);
                 wheel.reports = 0;
                 wheel.reversed = false;
         } else if (wheel.direction != direction) {
@@ -10936,12 +10970,12 @@ Terminal::resolve_reported_wheel() noexcept
                 return true;
         }
 
-        auto const after = repaint_rows(*this, m_screen->insert_delta, m_row_count, m_column_count);
+        auto const after = wheel_frame(*this);
         auto& pending = m_live_scroll_pending;
         /* When the wheel reverses between paints, opposing insert/delete
          * commands can cancel out or still leave a net shift in the first
          * direction. Preserve the motion already on screen in either case. */
-        if (wheel.reversed && pending.amount && wheel.before == after) {
+        if (wheel.reversed && pending.amount && wheel.before.rows == after.rows) {
                 pending = {};
                 m_live_scroll_pending_invalid = false;
                 wheel.reversed = false;
@@ -10951,7 +10985,7 @@ Terminal::resolve_reported_wheel() noexcept
         auto move = wheel_repaint_scroll(wheel.before, after, m_row_count, wheel.direction);
         if (!move.amount && wheel.reversed)
                 move = wheel_repaint_scroll(wheel.before, after, m_row_count, -wheel.direction);
-        if (move.bottom + 1 < m_row_count && wheel.before != after &&
+        if (move.bottom + 1 < m_row_count && wheel.before.rows != after.rows &&
             wait_for_repaint(move.bottom, move.amount))
                 return false;
         if (move.amount) {

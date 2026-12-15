@@ -809,8 +809,12 @@ public:
                         return area;
                 }
         };
+        struct WheelFrame {
+                RepaintRows rows{};
+                RepaintRows with_marker{};
+        };
         struct ReportedWheel {
-                RepaintRows before{};
+                WheelFrame before{};
                 int direction{};
                 unsigned reports{};
                 int64_t deadline{};

@@ -502,6 +502,60 @@ viewer_scroll(gconstpointer data)
         gtk_widget_destroy(window);
 }
 
+/* A full tmux repaint has no insert/delete command to fall back on. In
+ * copy mode the cursor can replace the last character of a line with '$'.
+ * Scroll onto that line and back, checking the whole stripe at each step. */
+static void
+viewer_marker(gconstpointer data)
+{
+        const char* replacement = data;
+        gboolean marker = strcmp(replacement, "x$") == 0;
+        VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
+        GtkWidget* widget = GTK_WIDGET(term);
+        vte_terminal_set_xfce_smooth_scroll_wheel(term, TRUE, 9., 155, 200);
+        GtkWidget* window = show(term);
+        int scale = gtk_widget_get_scale_factor(widget);
+        int h = scale * vte_terminal_get_char_height(term);
+        GtkBorder pad;
+        gtk_style_context_get_padding(gtk_widget_get_style_context(widget), GTK_STATE_FLAG_NORMAL, &pad);
+        int x = scale * (pad.left + 60 * vte_terminal_get_char_width(term));
+        vte_terminal_feed(term, "\033[?1049h\033[?25l\033[?1002h\033[?1006h", -1);
+        presentation = g_get_monotonic_time();
+        int previous = 19 * h;
+        for (int step = 0; step < 3; ++step) {
+                int first = step == 1 ? 10 : 19;
+                if (step)
+                        scroll(term, step == 1 ? GDK_SCROLL_UP : GDK_SCROLL_DOWN, 0., FALSE);
+                g_autoptr(GString) frame = g_string_new("\033[?2026h");
+                for (int r = 0; r < 42; ++r) {
+                        int n = first + r;
+                        g_string_append_printf(frame, "\033[%d;1H\033[2Krow %d\033[60G"
+                                               "\033[48;2;255;%d;0m    \033[0m\033[89G%s",
+                                               r + 1, n, n, step == 1 && r == 39 ? replacement : "xy");
+                }
+                g_string_append(frame, "\033[40;90H\033[?2026l");
+                vte_terminal_feed(term, frame->str, frame->len);
+                pump(45000);
+                int start = viewer_position(widget, h, x, pad.top * scale);
+                presentation += 80000;
+                int mid = viewer_position(widget, h, x, pad.top * scale);
+                presentation += 120000;
+                int end = viewer_position(widget, h, x, pad.top * scale);
+                g_assert_cmpint(end, ==, first * h);
+                if (step && marker) {
+                        g_assert_cmpint(start, ==, previous);
+                        g_assert_cmpint(mid, >, MIN(start, end));
+                        g_assert_cmpint(mid, <, MAX(start, end));
+                } else {
+                        g_assert_cmpint(start, ==, end);
+                        g_assert_cmpint(mid, ==, end);
+                }
+                previous = end;
+        }
+        presentation = 0;
+        gtk_widget_destroy(window);
+}
+
 /* A second result can arrive before the first has travelled even one row.
  * The unchanged stripe must cross each join without dropping any rows. */
 static void
@@ -990,5 +1044,8 @@ main(int argc, char** argv)
         g_test_add_func("/motion/wheel/steady", steady_wheel);
         g_test_add_data_func("/motion/viewer-wheel/up", GINT_TO_POINTER(-1), viewer_scroll);
         g_test_add_data_func("/motion/viewer-wheel/down", GINT_TO_POINTER(1), viewer_scroll);
+        g_test_add_data_func("/motion/viewer-wheel/tmux-marker", "x$", viewer_marker);
+        g_test_add_data_func("/motion/viewer-wheel/edited-last-cell", "xz", viewer_marker);
+        g_test_add_data_func("/motion/viewer-wheel/edited-prefix", "z$", viewer_marker);
         return g_test_run();
 }
