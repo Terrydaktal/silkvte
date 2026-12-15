@@ -11650,21 +11650,22 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
         if (!pixel_offset)
                 return;
 
-        if (footer > reveal) {
-                /* Glyphs can extend a pixel into a blank cell. Sample and
-                 * join at the middle of the separator so no part of the
-                 * last line travels with the prompt. */
+        /* Glyphs and cursor outlines can extend a pixel into a blank row.
+         * Stretch only its centre across the gap or the incoming line. */
+        auto const paint_separator = [&](double top, double height, double sample) {
                 cairo_save(cr);
                 cairo_set_operator(cr, op);
-                cairo_rectangle(cr, rect.x, rect.y + reveal, rect.width, footer - reveal);
+                cairo_rectangle(cr, rect.x, top, rect.width, height);
                 cairo_clip(cr);
-                cairo_translate(cr, 0, rect.y + reveal);
-                cairo_scale(cr, 1, footer - reveal);
-                cairo_set_source_surface(cr, frame, 0, -(animation.insert_bottom + separator));
+                cairo_translate(cr, 0, top);
+                cairo_scale(cr, 1, height);
+                cairo_set_source_surface(cr, frame, 0, -sample);
                 cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
                 cairo_paint(cr);
                 cairo_restore(cr);
-        }
+        };
+        if (footer > reveal)
+                paint_separator(rect.y + reveal, footer - reveal, animation.insert_bottom + separator);
 
         auto const bottom = rect.y + rect.height;
         if (remaining) {
@@ -11752,17 +11753,16 @@ Terminal::paint_live_scroll_frame(cairo_t* cr, int pixel_offset, cairo_operator_
 
                         auto const shift = offset - (i + 1) * height;
                         auto const top = transcript_end + shift;
-                        cairo_save(cr);
-                        cairo_rectangle(cr, rect.x, top, rect.width, height);
-                        cairo_clip(cr);
-                        cairo_set_source_surface(cr, frame, 0, shift);
-                        cairo_paint(cr);
+                        paint_separator(top, height, transcript_end + height / 2);
                         if (travel > 0) {
                                 auto const t = travel / fade;
+                                cairo_save(cr);
+                                cairo_rectangle(cr, rect.x, top, rect.width, height);
+                                cairo_clip(cr);
                                 cairo_set_source_surface(cr, frame, 0, offset);
                                 cairo_paint_with_alpha(cr, t * t * (3. - 2. * t));
+                                cairo_restore(cr);
                         }
-                        cairo_restore(cr);
 
                         /* Exclude this band from the full-opacity pass. */
                         exclude(top, height);
