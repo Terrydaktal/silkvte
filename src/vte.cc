@@ -4213,15 +4213,17 @@ activity_start(RepaintRows const& before, RepaintRows const& after,
         if (cursor < 5 || cursor < rows / 2 || cursor >= rows - 1)
                 return -1;
 
-        /* The old prompt is only a reliable anchor if it and another
-         * footer line are unchanged. */
-        if (previous_prompt &&
+        /* If the cursor moved away or a footer detail appeared or vanished,
+         * require the prompt and another line below it to stay fixed. */
+        if (!before[rows - 1] && !after[rows - 1])
+                return -1;
+        if ((previous_prompt || !before[rows - 1] || !after[rows - 1]) &&
             (before[cursor] != after[cursor] || !fixed_footer(before, after, rows, cursor - 1)))
                 return -1;
 
         auto const tail = cursor - 3;
         auto const start = [&](RepaintRows const& frame) {
-                if (!frame[rows - 1] || !frame[cursor] || frame[cursor - 1] || frame[cursor - 2] || !frame[tail])
+                if (!frame[cursor] || frame[cursor - 1] || frame[cursor - 2] || !frame[tail])
                         return -1;
                 auto first = tail;
                 while (first && frame[first - 1])

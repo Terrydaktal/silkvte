@@ -546,7 +546,7 @@ output_burst(gconstpointer data)
 
 enum Redraw { PANEL_PAIR, PANEL_ADJACENT, PREVIEW_PAIR, THREE_INSERT, THREE_SCROLL,
               REFLOW, REFLOW_SCROLL, REFLOW_INSERT,
-              SAME_WRAP, PARKED_CURSOR, RETURN_CURSOR,
+              SAME_WRAP, PARKED_CURSOR, RETURN_CURSOR, FOOTER_DETAIL,
               CLEAR_TAIL, CLEAR_PANEL, CLEAR_VISIBLE,
               INSERT_TAIL, INSERT_SCREEN };
 
@@ -554,7 +554,7 @@ static const int redraw_rows[] = {
         [PANEL_PAIR] = 3, [PANEL_ADJACENT] = 2, [PREVIEW_PAIR] = 4, [CLEAR_PANEL] = 3,
         [THREE_INSERT] = 9, [THREE_SCROLL] = 17,
         [REFLOW] = 3, [REFLOW_SCROLL] = 3, [REFLOW_INSERT] = 3, [SAME_WRAP] = 4,
-        [PARKED_CURSOR] = 3, [RETURN_CURSOR] = 3,
+        [PARKED_CURSOR] = 3, [RETURN_CURSOR] = 3, [FOOTER_DETAIL] = 3,
         [INSERT_SCREEN] = 0
 };
 
@@ -586,7 +586,7 @@ redraw_frame(VteTerminal* term, enum Redraw kind, gboolean second)
 {
         gboolean panel = has_panel(kind);
         gboolean wrapped = kind >= REFLOW && kind <= SAME_WRAP;
-        gboolean growing = kind >= PARKED_CURSOR && kind <= RETURN_CURSOR;
+        gboolean growing = kind >= PARKED_CURSOR && kind <= FOOTER_DETAIL;
         int shift = second ? redraw_rows[kind] : 0;
         g_autoptr(GString) frame = g_string_new("\033[?2026h\033[?25l");
         if (second && (kind == INSERT_TAIL || kind == INSERT_SCREEN))
@@ -616,8 +616,9 @@ redraw_frame(VteTerminal* term, enum Redraw kind, gboolean second)
                 g_string_append(frame, second ? "\r\n  └ first\r\n    second\r\n    third\r\n    +10 lines" :
                                                 "\r\n  └ pending");
                 g_string_append(frame, "\033[39;1HWorking\033[42;1H> prompt\033[43;1Hmodel usage");
-                g_string_append(frame, "\033[44;1HGoal active");
-                if (!second)
+                if (kind != FOOTER_DETAIL || second)
+                        g_string_append(frame, "\033[44;1HGoal active");
+                if (!second || kind == FOOTER_DETAIL)
                         g_string_append(frame, "\033[42;3H");
         } else if (three) {
                 /* A background command completes between two results.
@@ -724,7 +725,7 @@ redraw(gconstpointer data)
         gtk_style_context_get_padding(gtk_widget_get_style_context(widget), GTK_STATE_FLAG_NORMAL, &pad);
         int scale = gtk_widget_get_scale_factor(widget);
         int h = scale * vte_terminal_get_char_height(term), top = scale * pad.top;
-        gboolean growing = kind >= PARKED_CURSOR && kind <= RETURN_CURSOR;
+        gboolean growing = kind >= PARKED_CURSOR && kind <= FOOTER_DETAIL;
         int bottom = has_panel(kind) ? 29 : growing ? 38 : 39;
         int distance = redraw_rows[kind] * h;
         redraw_frame(term, kind, FALSE);
@@ -768,7 +769,8 @@ redraw(gconstpointer data)
                 }
                 cairo_surface_t* now = snapshot(widget);
                 /* The whole panel, including all separator rows, stays put. */
-                g_assert_cmpint(displacement(before, now, top + bottom * h, (44 - bottom) * h, 0, 0), ==, 0);
+                int end = kind == FOOTER_DETAIL ? 43 : 44;
+                g_assert_cmpint(displacement(before, now, top + bottom * h, (end - bottom) * h, 0, 0), ==, 0);
                 if (distance) {
                         gboolean three = kind == THREE_INSERT || kind == THREE_SCROLL;
                         int travel = displacement(before, now, top + distance, (three ? 15 : 18) * h, last, distance);
@@ -876,6 +878,7 @@ main(int argc, char** argv)
         g_test_add_data_func("/motion/redraw/same-wrap", GINT_TO_POINTER(SAME_WRAP), redraw);
         g_test_add_data_func("/motion/redraw/parked-cursor", GINT_TO_POINTER(PARKED_CURSOR), redraw);
         g_test_add_data_func("/motion/redraw/return-cursor", GINT_TO_POINTER(RETURN_CURSOR), redraw);
+        g_test_add_data_func("/motion/redraw/footer-detail", GINT_TO_POINTER(FOOTER_DETAIL), redraw);
         g_test_add_data_func("/motion/redraw/clear-visible", GINT_TO_POINTER(CLEAR_VISIBLE), redraw);
         g_test_add_data_func("/motion/redraw/clear-tail", GINT_TO_POINTER(CLEAR_TAIL), redraw);
         g_test_add_data_func("/motion/redraw/clear-panel", GINT_TO_POINTER(CLEAR_PANEL), redraw);
