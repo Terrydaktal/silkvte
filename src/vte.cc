@@ -4208,9 +4208,15 @@ panel_activity(Terminal const& terminal, RepaintRows const& before, RepaintRows 
  * the user is typing, the usage text changes or the cursor is hidden. */
 int
 activity_start(RepaintRows const& before, RepaintRows const& after,
-               int rows, int cursor, int shift) noexcept
+               int rows, int cursor, int shift, bool previous_prompt = false) noexcept
 {
         if (cursor < 5 || cursor < rows / 2 || cursor >= rows - 1)
+                return -1;
+
+        /* The old prompt is only a reliable anchor if it and another
+         * footer line are unchanged. */
+        if (previous_prompt &&
+            (before[cursor] != after[cursor] || !fixed_footer(before, after, rows, cursor - 1)))
                 return -1;
 
         auto const tail = cursor - 3;
@@ -4624,8 +4630,10 @@ Terminal::process_incoming()
         if (!m_output_before && m_live_scroll_enabled && !m_reported_wheel.direction &&
             m_live_scroll_frame && m_live_scroll_screen == m_screen && context.m_bottom &&
             m_row_count > repaint_min_distinct_rows && m_row_count <= repaint_max_rows &&
-            m_column_count <= repaint_max_columns && live_scroll_allowed())
+            m_column_count <= repaint_max_columns && live_scroll_allowed()) {
                 m_output_before = repaint_rows(*this, m_screen->insert_delta, m_row_count, m_column_count);
+                m_output_cursor_before = int(m_screen->cursor.row - m_screen->insert_delta);
+        }
 #endif
 
         /* PRIMARY is only published when a mouse selection ends.  Output can
@@ -11030,6 +11038,10 @@ Terminal::resolve_output_scroll() noexcept
         auto const fixed_prompt = prompt && before[cursor] == after[cursor] &&
                 fixed_footer(before, after, m_row_count, cursor - 1);
         auto activity = activity_start(before, after, m_row_count, cursor_row, move.amount);
+        /* A synchronized repaint can finish with the cursor parked on a
+         * status line. Only retry the old prompt for verified page motion. */
+        if (activity < 0 && move.amount && !move.top && m_output_cursor_before != cursor_row)
+                activity = activity_start(before, after, rows, m_output_cursor_before, move.amount, true);
         if (activity < 0)
                 activity = panel_activity(*this, before, after, rows, move);
         auto const fixed_activity = activity >= 0;
