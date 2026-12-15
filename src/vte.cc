@@ -11219,11 +11219,22 @@ Terminal::resolve_output_scroll() noexcept
                 return true;
         }
 
+        /* If a split repaint outlasted the hold, the reverse index may
+         * operate entirely on empty rows. There is no text to slide down
+         * into the newly painted controls or out of the erased area. */
+        auto const insert_top = (rect.y - m_border.top) / int(m_cell_height);
+        if (lower_insert && insert_top < rows &&
+            (std::none_of(before.begin() + insert_top, end, occupied) ||
+             std::none_of(after.begin() + insert_top, after.begin() + rows, occupied))) {
+                pending = {};
+                m_live_scroll_pending_invalid = false;
+                return true;
+        }
+
         /* A reverse index can reserve space for a rewrite of the whole
          * transcript, even when none of the history survives. If the
          * controls were repainted in place, animating the provisional
          * insert would show both the old and new footer. */
-        auto const insert_top = (rect.y - m_border.top) / int(m_cell_height);
         if (pending.amount < 0 && pending.amount > -rows &&
             rect.y + rect.height >= m_border.top + rows * m_cell_height &&
             before[rows - 1] && before[rows - 1] == after[rows - 1] &&

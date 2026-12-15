@@ -721,7 +721,7 @@ wrapped_preview(gconstpointer data)
         gtk_widget_destroy(window);
 }
 
-enum Split { AFTER_ERASE = 1, AFTER_RESERVE = 2 };
+enum Split { AFTER_ERASE = 1, AFTER_RESERVE = 2, EXPIRE_HOLD = 4 };
 
 /* tmux can send three synchronized updates for one command completion.
  * The visible cursor stays above the footer until the last update. */
@@ -757,6 +757,12 @@ split_completion(gconstpointer data)
                 cairo_surface_t* held = snapshot(widget);
                 g_assert_cmpint(displacement(before, held, 0, height, 0, 0), ==, 0);
                 cairo_surface_destroy(held);
+                if (split & EXPIRE_HOLD) {
+                        pump(90000);
+                        cairo_surface_t* cleared = snapshot(widget);
+                        g_assert_cmpint(displacement(before, cleared, height - 6 * h, 6 * h, 0, 0), ==, -1);
+                        cairo_surface_destroy(cleared);
+                }
         }
         vte_terminal_feed(term, final, -1);
         wait_for_cursor_row(term, 42);
@@ -926,6 +932,8 @@ main(int argc, char** argv)
         g_test_add_data_func("/motion/completion/erase", GINT_TO_POINTER(AFTER_ERASE), split_completion);
         g_test_add_data_func("/motion/completion/reserve", GINT_TO_POINTER(AFTER_RESERVE), split_completion);
         g_test_add_data_func("/motion/completion/both", GINT_TO_POINTER(AFTER_ERASE | AFTER_RESERVE), split_completion);
+        g_test_add_data_func("/motion/completion/late-reserve", GINT_TO_POINTER(AFTER_ERASE | EXPIRE_HOLD), split_completion);
+        g_test_add_data_func("/motion/completion/late-repaint", GINT_TO_POINTER(AFTER_RESERVE | EXPIRE_HOLD), split_completion);
         g_test_add_data_func("/motion/redraw/recommit-wrap", GINT_TO_POINTER(RESTORE_WRAP), wrapped_preview);
         g_test_add_data_func("/motion/redraw/remove-wrap", GINT_TO_POINTER(REMOVE_WRAP), wrapped_preview);
         g_test_add_data_func("/motion/redraw/recommit-bottom", GINT_TO_POINTER(RESTORE_BOTTOM), wrapped_preview);
