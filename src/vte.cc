@@ -10999,15 +10999,18 @@ Terminal::resolve_output_scroll() noexcept
         auto const cursor = m_modes_private.DEC_TEXT_CURSOR() ? cursor_row : -1;
         /* A multiplexer can finish a paint between erasing the tail of
          * a pane and redrawing its controls. Keep the last complete image
-         * briefly, including when the erase itself was synchronized. */
+         * briefly, including when the erase itself was synchronized.
+         * While reserving lines the visible cursor can be anywhere in
+         * the erased suffix, well above the old prompt. */
         auto const rows = int(m_row_count);
         auto const footer_start = rows - 5;
+        auto const erase_start = cursor < 0 ? footer_start : std::min(cursor, footer_start);
         auto const occupied = [](auto row) { return row != 0; };
-        if (footer_start > 0 && (cursor < 0 || cursor >= footer_start) &&
+        if (footer_start > 0 &&
             (before[rows - 1] || before[rows - 2]) &&
-            std::none_of(after.begin() + footer_start, after.begin() + rows, occupied) &&
+            std::none_of(after.begin() + erase_start, after.begin() + rows, occupied) &&
             std::count_if(before.begin() + footer_start, before.begin() + rows, occupied) >= 2 &&
-            std::any_of(after.begin(), after.begin() + footer_start, occupied) &&
+            std::any_of(after.begin(), after.begin() + erase_start, occupied) &&
             defer_live_repaint(40, true))
                 return false;
         auto const prompt_moved_up = cursor >= 0 && prompt_repositioned(before, after, m_row_count, cursor);

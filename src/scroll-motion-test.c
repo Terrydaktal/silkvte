@@ -654,6 +654,18 @@ redraw_frame(VteTerminal* term, enum Redraw kind, gboolean second)
         vte_terminal_feed(term, frame->str, frame->len);
 }
 
+static void
+wait_for_cursor_row(VteTerminal* term, int row)
+{
+        glong x, y;
+        gint64 deadline = g_get_monotonic_time() + G_USEC_PER_SEC;
+        do {
+                g_main_context_iteration(NULL, FALSE);
+                vte_terminal_get_cursor_position(term, &x, &y);
+        } while (y != row - 1 && g_get_monotonic_time() < deadline);
+        g_assert_cmpint(y, ==, row - 1);
+}
+
 enum Preview { RESTORE_WRAP, REMOVE_WRAP, RESTORE_BOTTOM, REMOVE_BOTTOM, RESTORE_HEADING, EDIT_BOTTOM };
 
 /* tmux may forward the removal, first line and continuation separately.
@@ -696,13 +708,7 @@ wrapped_preview(gconstpointer data)
                         "\r\n\r\nstatus\r\ninterrupt\033[J\033[%d;3H\033[?2026l",
                         prompts[i], prompts[i]);
                 vte_terminal_feed(term, frame->str, frame->len);
-                glong x, y;
-                gint64 deadline = g_get_monotonic_time() + G_USEC_PER_SEC;
-                do {
-                        g_main_context_iteration(NULL, FALSE);
-                        vte_terminal_get_cursor_position(term, &x, &y);
-                } while (y != prompts[i] - 1 && g_get_monotonic_time() < deadline);
-                g_assert_cmpint(y, ==, prompts[i] - 1);
+                wait_for_cursor_row(term, prompts[i]);
                 cairo_surface_t* now = snapshot(widget);
                 g_assert_cmpint(displacement(before, now, 0, height, 0, 0), ==, kind == EDIT_BOTTOM ? -1 : 0);
                 cairo_surface_destroy(now);
@@ -711,6 +717,58 @@ wrapped_preview(gconstpointer data)
         cairo_surface_t* settled = snapshot(widget);
         g_assert_cmpint(displacement(before, settled, 0, height, 0, 0), ==, restore ? 0 : -1);
         cairo_surface_destroy(settled);
+        cairo_surface_destroy(before);
+        gtk_widget_destroy(window);
+}
+
+enum Split { AFTER_ERASE = 1, AFTER_RESERVE = 2 };
+
+/* tmux can send three synchronized updates for one command completion.
+ * The visible cursor stays above the footer until the last update. */
+static void
+split_completion(gconstpointer data)
+{
+        int split = GPOINTER_TO_INT(data);
+        VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
+        GtkWidget* widget = GTK_WIDGET(term);
+        vte_terminal_set_xfce_smooth_scroll_output(term, TRUE, 50, 70, 20);
+        vte_terminal_set_cursor_blink_mode(term, VTE_CURSOR_BLINK_OFF);
+        GtkWidget* window = show(term);
+        int h = gtk_widget_get_scale_factor(widget) * vte_terminal_get_char_height(term);
+        char const* footer = "\033[39;1HWorking\033[42;1H> prompt\033[44;1Husage\033[?25h\033[42;3H";
+        char const* erase = "\033[?2026h\033[30;1H\033[J\033[A\033[K\033[?2026l";
+        char const* reserve = "\033[?2026h\033[29;44r\033[29;1H\033M\033M\033M\033M\033M"
+                              "\033M\033M\033M\033M\033[r\033[37;1H\033[?2026l";
+        g_autofree char* initial = g_strconcat("history\033[28;1Hprevious\033[30;1HRunning command"
+                "\r\n  line 2\r\n  line 3\r\n  ...", footer, NULL);
+        g_autofree char* final = g_strconcat("\033[?2026h\033[30;1HRan command"
+                "\r\n  line 2\r\n  line 3\r\n  ...\r\n  output\r\n  output\r\n  output\r\n  +86 lines",
+                footer, "\033[?2026l", NULL);
+        vte_terminal_feed(term, initial, -1);
+        pump(80000);
+        presentation = g_get_monotonic_time();
+        cairo_surface_t* before = snapshot(widget);
+        int height = cairo_image_surface_get_height(before);
+        for (int i = 0; i < 2; ++i) {
+                vte_terminal_feed(term, i ? reserve : erase, -1);
+                if (!(split & (i ? AFTER_RESERVE : AFTER_ERASE)))
+                        continue;
+                wait_for_cursor_row(term, i ? 37 : 29);
+                cairo_surface_t* held = snapshot(widget);
+                g_assert_cmpint(displacement(before, held, 0, height, 0, 0), ==, 0);
+                cairo_surface_destroy(held);
+        }
+        vte_terminal_feed(term, final, -1);
+        wait_for_cursor_row(term, 42);
+        for (int tick = 0; tick <= 90; ++tick) {
+                cairo_surface_t* now = snapshot(widget);
+                g_assert_cmpint(displacement(before, now, height - 6 * h, 6 * h, 0, 0), ==, 0);
+                if (tick == 90)
+                        g_assert_cmpint(displacement(before, now, height - 15 * h, 8 * h, 0, 0), ==, -1);
+                cairo_surface_destroy(now);
+                presentation += 8333;
+        }
+        presentation = 0;
         cairo_surface_destroy(before);
         gtk_widget_destroy(window);
 }
@@ -739,14 +797,7 @@ redraw(gconstpointer data)
                  * before the rest of the pane. A real erase must still win. */
                 vte_terminal_feed(term, kind == CLEAR_VISIBLE ? "\033[24;1H\033[J\033[42;1H" :
                                   "\033[?2026h\033[?25l\033[24;1H\033[J\033[?2026l", -1);
-                glong x, y;
-                int target = kind == CLEAR_VISIBLE ? 41 : 23;
-                gint64 deadline = g_get_monotonic_time() + G_USEC_PER_SEC;
-                do {
-                        g_main_context_iteration(NULL, FALSE);
-                        vte_terminal_get_cursor_position(term, &x, &y);
-                } while (y != target && g_get_monotonic_time() < deadline);
-                g_assert_cmpint(y, ==, target);
+                wait_for_cursor_row(term, kind == CLEAR_VISIBLE ? 42 : 24);
                 cairo_surface_t* held = snapshot(widget);
                 g_assert_cmpint(displacement(before, held, top, 44 * h, 0, 0), ==, 0);
                 cairo_surface_destroy(held);
@@ -872,6 +923,9 @@ main(int argc, char** argv)
         g_test_init(&argc, &argv, NULL);
         if (!gtk_init_check(&argc, &argv))
                 return 77;
+        g_test_add_data_func("/motion/completion/erase", GINT_TO_POINTER(AFTER_ERASE), split_completion);
+        g_test_add_data_func("/motion/completion/reserve", GINT_TO_POINTER(AFTER_RESERVE), split_completion);
+        g_test_add_data_func("/motion/completion/both", GINT_TO_POINTER(AFTER_ERASE | AFTER_RESERVE), split_completion);
         g_test_add_data_func("/motion/redraw/recommit-wrap", GINT_TO_POINTER(RESTORE_WRAP), wrapped_preview);
         g_test_add_data_func("/motion/redraw/remove-wrap", GINT_TO_POINTER(REMOVE_WRAP), wrapped_preview);
         g_test_add_data_func("/motion/redraw/recommit-bottom", GINT_TO_POINTER(RESTORE_BOTTOM), wrapped_preview);
