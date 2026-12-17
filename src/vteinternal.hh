@@ -773,6 +773,9 @@ public:
                 int64_t wheel_duration{};
                 double wheel_tangent{};
                 double wheel_rate{};  // confirmed movement in device pixels per microsecond
+                int64_t wheel_frame_time{};
+                int64_t wheel_interval{};
+                int64_t wheel_delay{};
                 double output_speed{1.};
                 int reveal_rows{};
                 int padding_rows{};
@@ -786,6 +789,8 @@ public:
                 int insert_bottom{};  // final top of the displaced prompt, in widget coordinates
                 int insert_mask{};    // replaced preview above the old prompt, in device pixels
                 int footer_height{};  // prompt moves down before the first upward scroll
+
+                double wheel_progress(int64_t now) noexcept;
 
                 int remaining_mask(int offset) const noexcept
                 {

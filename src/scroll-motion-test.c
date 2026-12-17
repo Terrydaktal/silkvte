@@ -521,16 +521,21 @@ viewer_transition(gconstpointer data)
         vte_terminal_feed(term, "\033[?1049h\033[?25l\033[?1002h\033[?1006h", -1);
         gint64 start = g_get_monotonic_time();
         int first = 10, last = first * h;
-        int second = 27;
+        int second = direction ? 27 : 3;
         for (int tick = -1; tick <= second + 40; ++tick) {
+                /* Miss three presentations in an ongoing 180 Hz burst. */
+                if (!direction && tick >= 10 && tick <= 12)
+                        continue;
                 presentation = start + tick * G_USEC_PER_SEC / 180;
                 if (tick == -1 || tick == 0 || tick == second) {
                         int before = tick < 0 ? last : viewer_position(widget, h, x, pad.top * scale);
-                        if (tick == 0) {
+                        if (tick == 0 && direction) {
                                 first += 18;
                         } else if (tick >= 0) {
-                                g_assert_cmpint(before, >, 10 * h);
-                                g_assert_cmpint(before, <, first * h);
+                                if (direction) {
+                                        g_assert_cmpint(before, >, 10 * h);
+                                        g_assert_cmpint(before, <, first * h);
+                                }
                                 scroll(term, direction < 0 ? GDK_SCROLL_UP : GDK_SCROLL_DOWN, 0., FALSE);
                                 first += direction < 0 ? -9 : 9;
                         }
@@ -539,7 +544,12 @@ viewer_transition(gconstpointer data)
                         pump(45000);
                         g_assert_cmpint(viewer_position(widget, h, x, pad.top * scale), ==, before);
                 }
-                last = viewer_position(widget, h, x, pad.top * scale);
+                int pos = viewer_position(widget, h, x, pad.top * scale);
+                if (!direction) {
+                        g_assert_cmpint(pos, >=, last);
+                        g_assert_cmpint(pos - last, <, h);
+                }
+                last = pos;
         }
         g_assert_cmpint(last, ==, first * h);
         presentation = 0;
@@ -1168,6 +1178,7 @@ main(int argc, char** argv)
         g_test_add_data_func("/motion/viewer-wheel/down", GINT_TO_POINTER(1), viewer_scroll);
         g_test_add_data_func("/motion/viewer-wheel/from-output", GINT_TO_POINTER(1), viewer_transition);
         g_test_add_data_func("/motion/viewer-wheel/reverse-output", GINT_TO_POINTER(-1), viewer_transition);
+        g_test_add_data_func("/motion/viewer-wheel/late-frame", NULL, viewer_transition);
         g_test_add_data_func("/motion/viewer-wheel/tmux-marker", "x$", viewer_marker);
         g_test_add_data_func("/motion/viewer-wheel/edited-last-cell", "xz", viewer_marker);
         g_test_add_data_func("/motion/viewer-wheel/edited-prefix", "z$", viewer_marker);

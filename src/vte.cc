@@ -11482,6 +11482,32 @@ Terminal::live_scroll_backlog_pixels() const noexcept
         return int(m_live_scroll_backlog_rows) * m_live_scroll_geometry.cell_height * m_live_scroll_geometry.scale;
 }
 
+double
+Terminal::LiveScrollAnimation::wheel_progress(int64_t now) noexcept
+{
+        /* A tick and its draw share a timestamp. Advance once, using the
+         * observed frame spacing so a steady slower display keeps its pace. */
+        auto const last = std::max(last_time, wheel_frame_time);
+        auto const elapsed = std::max(now, last) - last_time;
+        if (elapsed >= wheel_duration)
+                return 1.;
+
+        if (now > last) {
+                auto const delta = now - last;
+                /* After a missed frame, advance by 1.25 intervals and spread
+                 * up to three deferred intervals over the following draws.
+                 * Taper the delay to zero by the original end time. */
+                if (wheel_interval && delta > wheel_interval * 3 / 2)
+                        wheel_delay = std::min(3 * wheel_interval, wheel_delay + delta - wheel_interval * 5 / 4);
+                else
+                        wheel_delay = std::max<int64_t>(0, wheel_delay - delta / 4);
+                wheel_delay = std::min(wheel_delay, (wheel_duration - elapsed) / 2);
+                wheel_interval = delta;
+                wheel_frame_time = now;
+        }
+        return double(elapsed - wheel_delay) / wheel_duration;
+}
+
 int
 Terminal::live_scroll_offset(int64_t now) noexcept
 {
@@ -11492,7 +11518,7 @@ Terminal::live_scroll_offset(int64_t now) noexcept
                 return 0;
 
         if (animation.wheel_duration) {
-                auto const progress = std::clamp(double(now - animation.last_time) / animation.wheel_duration, 0., 1.);
+                auto const progress = animation.wheel_progress(now);
                 auto const remaining = 1. - progress;
                 auto const start = std::abs(animation.strip_offset);
                 auto const tangent = animation.wheel_tangent;
@@ -11558,6 +11584,7 @@ Terminal::retarget_reported_wheel(LiveScrollAnimation& next, GdkFrameClock* cloc
                 next.wheel_tangent = std::clamp(next.velocity * next.wheel_duration, 0., 3. * next.distance);
                 return;
         }
+        next.wheel_interval = previous.wheel_interval;
         auto const elapsed = std::max<int64_t>(next.last_time - previous.last_time, 0);
         auto const step = std::abs(pixels);
         gint64 refresh = 0;
