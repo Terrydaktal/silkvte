@@ -106,6 +106,12 @@ enum ShellIntegrationMode {
 #define VTE_ATTR_SHELLINTEGRATION_VALUE_MASK   (VTE_ATTR_VALUE_MASK(VTE_ATTR_SHELLINTEGRATION_BITS))
 #define VTE_ATTR_SHELLINTEGRATION(v)           ((v) << VTE_ATTR_SHELLINTEGRATION_SHIFT)
 
+/* Copy-only row hint on the first cell. These bits travel with the text
+ * through the ring stream and reflow, not with the cursor's SGR state. */
+#define VTE_ATTR_COPY_SHIFT 21
+#define VTE_ATTR_COPY_MASK (0x1ffU << VTE_ATTR_COPY_SHIFT)
+static_assert(VTE_ATTR_SHELLINTEGRATION_SHIFT + VTE_ATTR_SHELLINTEGRATION_BITS <= VTE_ATTR_COPY_SHIFT);
+
 /* Used internally only */
 #define VTE_ATTR_BOXED_SHIFT           (31)
 #define VTE_ATTR_BOXED_BITS            (1)

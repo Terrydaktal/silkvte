@@ -7656,6 +7656,23 @@ try
         ++it; /* could now be cend */
 
         switch (*osc) {
+        case 6973: {
+                // OSC 6973;1;flags;indent ST describes a completed display row.
+                if (it == cend || it.number() != 1 || ++it == cend)
+                        break;
+                auto const flags = it.number();
+                if (!flags || *flags > 6 || *flags == 3 || ++it == cend)
+                        break;
+                auto const indent = it.number();
+                if (!indent || *indent > 63 || ++it != cend)
+                        break;
+                if (auto cell = _vte_row_data_get_writable(ensure_row(), 0)) {
+                        auto const hint = unsigned(*flags | (*indent << 3));
+                        cell->attr.attr = (cell->attr.attr & ~VTE_ATTR_COPY_MASK) |
+                                (hint << VTE_ATTR_COPY_SHIFT);
+                }
+                break;
+        }
         case VTE_OSC_VTECWF:
                 set_termprop_uri(seq, it, cend,
                                  VTE_PROPERTY_ID_CURRENT_FILE_URI,

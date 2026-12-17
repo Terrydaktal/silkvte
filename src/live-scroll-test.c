@@ -41,6 +41,48 @@ cell_height_pixels(VteTerminal* terminal)
         return gtk_widget_get_scale_factor(GTK_WIDGET(terminal)) * vte_terminal_get_char_height(terminal);
 }
 
+static void
+check_logical_copy(void)
+{
+        VteTerminal* terminal = VTE_TERMINAL(vte_terminal_new());
+        GtkWidget* window = make_window(terminal);
+        vte_terminal_feed(terminal,
+                          "\xe2\x80\xa2 Hello\033]6973;1;4;2\033\\\r\n"
+                          "  world (/home/\033]6973;1;6;2\033\\\r\n"
+                          "  archive.sqlite3)\033]6973;1;1;2\033\\\r\n\r\n"
+                          "  code\033]6973;1;4;2\033\\\r\n"
+                          "no gutter\033]6973;1;2;2\033\\\r\n"
+                          "  real indent\033]6973;1;2;66\033\\\r\n"
+                          "  standalone\033]6973;1;2;2\033\\\r\n", -1);
+        // Send the marked rows into scrollback, not just the visible grid.
+        for (int i = 0; i < 100; i++)
+                vte_terminal_feed(terminal, "filler\r\n", -1);
+        gint64 const deadline = g_get_monotonic_time() + G_USEC_PER_SEC;
+        while (g_get_monotonic_time() < deadline) {
+                g_main_context_iteration(NULL, FALSE);
+                glong row;
+                vte_terminal_get_cursor_position(terminal, NULL, &row);
+                if (row >= 108)
+                        break;
+                g_usleep(1000);
+        }
+        vte_terminal_select_all(terminal);
+        char* text = vte_terminal_get_text_selected(terminal, VTE_FORMAT_TEXT);
+        g_assert_true(g_str_has_prefix(text,
+            "Hello world (/home/archive.sqlite3)\n\ncode\nno gutter\n  real indent\nstandalone\nfiller"));
+        g_free(text);
+        char* html = vte_terminal_get_text_selected(terminal, VTE_FORMAT_HTML);
+        g_assert_nonnull(strstr(html, "archive.sqlite3"));
+        g_free(html);
+        vte_terminal_unselect_all(terminal);
+        vte_terminal_set_size(terminal, 12, 32);
+        vte_terminal_select_all(terminal);
+        text = vte_terminal_get_text_selected(terminal, VTE_FORMAT_TEXT);
+        g_assert_true(g_str_has_prefix(text, "Hello world (/home/archive.sqlite3)\n\ncode\n"));
+        g_free(text);
+        gtk_widget_destroy(window);
+}
+
 static GdkPixbuf*
 pixel_strip(GtkWidget* window, int x)
 {
@@ -1119,6 +1161,7 @@ main(int argc, char** argv)
         g_test_add_data_func("/live-scroll/insert/tools", "\033[13;r\033[13;1H\033[6T\033[r", check_insert_tools);
         g_test_add_data_func("/live-scroll/insert/tools-short", "\033[13;r\033[13;1H\033[2T\033[r", check_insert_tools);
         g_test_add_data_func("/live-scroll/insert/tools-repaint", "", check_insert_tools);
+        g_test_add_func("/live-scroll/copy/logical-lines", check_logical_copy);
         g_test_add_func("/live-scroll/insert/overflow", check_insert_overflow);
         g_test_add_data_func("/live-scroll/first-overflow", GINT_TO_POINTER(TRUE), check_first_overflow);
         g_test_add_data_func("/live-scroll/repaint-overflow", GINT_TO_POINTER(FALSE), check_first_overflow);

@@ -5169,7 +5169,8 @@ _vte_terminal_get_text_range_format_full(VteTerminal *terminal,
                                          long end_row,
                                          long end_col,
                                          bool block_mode,
-                                         gsize* length) noexcept
+                                         gsize* length,
+                                         bool logical_copy = false) noexcept
 try
 {
         g_return_val_if_fail(VTE_IS_TERMINAL(terminal), nullptr);
@@ -5190,7 +5191,8 @@ try
                        block_mode,
                        false /* preserve_empty */,
                        text.get(),
-                       format == VTE_FORMAT_HTML ? &attributes : nullptr);
+                       format == VTE_FORMAT_HTML ? &attributes : nullptr,
+                       logical_copy);
 
         if (format == VTE_FORMAT_HTML)
                 text = vte::take_freeable(impl->attributes_to_html(text.get(), &attributes));
@@ -6841,7 +6843,7 @@ try
                                                         selection.end_row(),
                                                         selection.end_column(),
                                                         impl->m_selection_block_mode,
-                                                        length);
+                                                        length, true);
 }
 catch (...)
 {

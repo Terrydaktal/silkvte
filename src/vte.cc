@@ -7361,7 +7361,8 @@ Terminal::get_text(vte::grid::row_t start_row,
                    bool block,
                    bool preserve_empty,
                    GString *string,
-                   VteCharAttrList *attributes)
+                   VteCharAttrList *attributes,
+                   bool logical_copy)
 {
 	const VteCell *pcell = NULL;
 	struct _VteCharAttributes attr;
@@ -7395,12 +7396,47 @@ Terminal::get_text(vte::grid::row_t start_row,
         }
 
         vte::grid::column_t lcol = block ? 0 : start_col;
+        bool continues = false;
+        bool previous_wrapped = false;
         vte::grid::row_t row;
         for (row = start_row; row < end_row + 1; row++, lcol = 0) {
 		VteRowData const* row_data = find_row_data(row);
                 gsize last_empty, last_nonempty;
                 vte::grid::column_t last_emptycol, last_nonemptycol;
                 vte::grid::column_t line_last_column = (!block && row == end_row) ? end_col : m_column_count;
+
+                // Copy only: never change the grid used for hit testing, links,
+                // rectangular selections or searches. A join needs both halves.
+                if (!row_data)
+                        continues = false;
+                if (logical_copy && !block && row_data) {
+                        auto first = _vte_row_data_get(row_data, 0);
+                        auto hint = first ? (first->attr.attr & VTE_ATTR_COPY_MASK) >> VTE_ATTR_COPY_SHIFT : 0u;
+                        auto const indent = int(hint >> 3);
+                        for (int i = 0; i < indent; ++i) {
+                                auto cell = _vte_row_data_get(row_data, i);
+                                if (!cell || (cell->c != ' ' && !(i == 0 && indent == 2 && cell->c == 0x2022))) {
+                                        hint = 0;
+                                        break;
+                                }
+                        }
+                        if (hint && line_last_column > indent && _vte_row_data_get(row_data, indent)) {
+                                lcol = std::max<vte::grid::column_t>(lcol, indent);
+                                if (continues && (hint & 3) && string->len && string->str[string->len - 1] == '\n') {
+                                        g_string_truncate(string, string->len - 1);
+                                        if (attributes)
+                                                vte_char_attr_list_set_size(attributes, string->len);
+                                        // Let the first body cell supply the HTML attributes
+                                        // for a joining space, never the newline sentinel.
+                                        if ((hint & 3) == 2)
+                                                g_string_append_c(string, ' ');
+                                }
+                        }
+                        // Resizing may split a marked row into native soft wraps.
+                        // Only the first fragment carries the row's marker.
+                        if (hint || !previous_wrapped)
+                                continues = (hint & 4) != 0;
+                }
 
                 last_empty = last_nonempty = string->len;
                 last_emptycol = last_nonemptycol = -1;
@@ -7511,7 +7547,8 @@ Terminal::get_text(vte::grid::row_t start_row,
 		else if (row < end_row) {
 			/* If we didn't softwrap, add a newline. */
 			/* XXX need to clear row->soft_wrap on deletion! */
-                        if (!m_screen->row_data->is_soft_wrapped(row)) {
+                        previous_wrapped = m_screen->row_data->is_soft_wrapped(row);
+                        if (!previous_wrapped) {
 				g_string_append_c(string, '\n');
 			}
 		}
@@ -7565,7 +7602,7 @@ Terminal::get_selected_text(GString *string,
                         m_selection_block_mode,
                         false /* preserve_empty */,
                         string,
-                        attributes);
+                        attributes, true);
 }
 
 #if VTE_DEBUG
