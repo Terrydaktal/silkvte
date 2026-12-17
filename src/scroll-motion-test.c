@@ -449,13 +449,12 @@ viewer_position(GtkWidget* widget, int h, int x, int top)
 }
 
 static void
-viewer_scroll(gconstpointer data)
+viewer_scroll_run(int direction, const int* reports, int count, int step)
 {
-        int direction = GPOINTER_TO_INT(data);
         VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
         GtkWidget* widget = GTK_WIDGET(term);
         vte_terminal_set_xfce_smooth_scroll_output(term, TRUE, 50, 70, 20);
-        vte_terminal_set_xfce_smooth_scroll_wheel(term, TRUE, 10., 155, 200);
+        vte_terminal_set_xfce_smooth_scroll_wheel(term, TRUE, step, 155, 200);
         GtkWidget* window = show(term);
         int scale = gtk_widget_get_scale_factor(widget);
         int h = scale * vte_terminal_get_char_height(term);
@@ -466,14 +465,17 @@ viewer_scroll(gconstpointer data)
         int first = direction > 0 ? 10 : 190;
         int previous = first * h, speed = 0, peak = 0, surge = 0;
         gint64 start = g_get_monotonic_time();
-        gint64 draw_times[168];
-        /* 18 ten-row notches at 30/s on a simulated 180 Hz clock. */
-        for (int tick = -6; tick < 162; ++tick) {
+        int last_report = reports[count - 1];
+        int samples = last_report + 66;
+        g_autofree gint64* draw_times = g_new(gint64, samples);
+        int next = 0;
+        for (int tick = -6; tick < samples - 6; ++tick) {
                 presentation = start + tick * G_USEC_PER_SEC / 180;
-                if (tick % 6 == 0 && tick < 108) {
+                if (tick == -6 || (next < count && tick == reports[next])) {
                         if (tick >= 0) {
                                 scroll(term, direction > 0 ? GDK_SCROLL_DOWN : GDK_SCROLL_UP, 0., FALSE);
-                                first += direction * 10;
+                                first += direction * step;
+                                ++next;
                         }
                         g_autofree char* text = viewer_frame(first, TRUE);
                         vte_terminal_feed(term, text, -1);
@@ -484,6 +486,10 @@ viewer_scroll(gconstpointer data)
                 draw_times[tick + 6] = g_get_monotonic_time() - draw_start;
                 int travel = direction * (current - previous);
                 g_assert_cmpint(travel, >=, 0);
+                /* After accelerating, a continuous run should not stop at
+                 * the end of each group and restart at the next one. */
+                if (tick >= 4 && tick <= last_report)
+                        g_assert_cmpint(travel, >, 0);
                 g_assert_cmpint(direction * (first * h - current), >=, 0);
                 peak = MAX(peak, travel);
                 surge = MAX(surge, ABS(travel - speed));
@@ -491,8 +497,8 @@ viewer_scroll(gconstpointer data)
                 previous = current;
         }
         g_test_message("180 Hz, peak %d px/frame, largest speed change %d px/frame", peak, surge);
-        qsort(draw_times, G_N_ELEMENTS(draw_times), sizeof(gint64), compare_interval);
-        gint64 p95 = draw_times[G_N_ELEMENTS(draw_times) * 95 / 100];
+        qsort(draw_times, samples, sizeof(gint64), compare_interval);
+        gint64 p95 = draw_times[samples * 95 / 100];
         g_test_message("Offscreen draw and pixel scan p95 %.2f ms", p95 / 1000.);
         g_assert_cmpint(p95, <, G_USEC_PER_SEC / 180);
         g_assert_cmpint(previous, ==, first * h);
@@ -500,6 +506,25 @@ viewer_scroll(gconstpointer data)
         g_assert_cmpint(surge, <, h);
         presentation = 0;
         gtk_widget_destroy(window);
+}
+
+static void
+viewer_scroll(gconstpointer data)
+{
+        /* 18 ten-row notches at 30/s on a simulated 180 Hz clock. */
+        int reports[18];
+        for (int i = 0; i < 18; ++i)
+                reports[i] = 6 * i;
+        viewer_scroll_run(GPOINTER_TO_INT(data), reports, G_N_ELEMENTS(reports), 10);
+}
+
+static void
+viewer_grouped_scroll(gconstpointer data)
+{
+        /* Nine-row reports in groups separated by 200–222 ms, sampled
+         * from a tmux scrollback session and rounded to 180 Hz ticks. */
+        static const int reports[] = {0, 4, 7, 47, 50, 53, 89, 93, 96, 100, 136, 140, 142, 146};
+        viewer_scroll_run(GPOINTER_TO_INT(data), reports, G_N_ELEMENTS(reports), 9);
 }
 
 /* Sample the same frame on both sides of a wheel repaint. A new target
@@ -1176,6 +1201,8 @@ main(int argc, char** argv)
         g_test_add_func("/motion/wheel/steady", steady_wheel);
         g_test_add_data_func("/motion/viewer-wheel/up", GINT_TO_POINTER(-1), viewer_scroll);
         g_test_add_data_func("/motion/viewer-wheel/down", GINT_TO_POINTER(1), viewer_scroll);
+        g_test_add_data_func("/motion/viewer-wheel/grouped-down", GINT_TO_POINTER(1), viewer_grouped_scroll);
+        g_test_add_data_func("/motion/viewer-wheel/grouped-up", GINT_TO_POINTER(-1), viewer_grouped_scroll);
         g_test_add_data_func("/motion/viewer-wheel/from-output", GINT_TO_POINTER(1), viewer_transition);
         g_test_add_data_func("/motion/viewer-wheel/reverse-output", GINT_TO_POINTER(-1), viewer_transition);
         g_test_add_data_func("/motion/viewer-wheel/late-frame", NULL, viewer_transition);

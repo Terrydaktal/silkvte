@@ -11602,24 +11602,24 @@ Terminal::retarget_reported_wheel(LiveScrollAnimation& next, GdkFrameClock* cloc
                 auto const duration = int64_t(previous.wheel_duration * std::sqrt(next.distance / step));
                 next.wheel_duration = std::min(next.wheel_duration, std::max(duration, minimum));
         } else if ((offset < 0) == (pixels < 0)) {
-                /* Wheel reports tend to arrive in groups. Carry velocity
-                 * across the short gaps instead of racing to the end of each
-                 * group. Only overlapping notches get extra settling time. */
-                constexpr auto window = 60 * G_TIME_SPAN_MILLISECOND;
-                auto const tail = std::min<int64_t>(window, next.wheel_duration * 2 / 5);
+                /* Estimate speed over a wheel step rather than just the
+                 * closely spaced reports at the start of a group. Until we
+                 * have a measured rate, allow one screen per window. */
+                auto const window = std::min<int64_t>(next.wheel_duration, 150 * G_TIME_SPAN_MILLISECOND);
+                auto const continuing = previous.wheel_rate > 0.;
+                auto const rate = continuing ? previous.wheel_rate : double(viewport) / window;
+                next.wheel_rate = (rate * window + step) / (window + elapsed);
+
+                /* Keep two quick notches responsive. Once the user keeps
+                 * rolling, carry motion through gaps between groups. */
+                auto const tail = continuing ? window * 2 / 3 : window * 2 / 5;
                 auto const burst = std::min<int64_t>(next.wheel_duration + tail,
                                                      600 * G_TIME_SPAN_MILLISECOND);
 
-                /* The retained strip holds two screens. Estimate how long
-                 * it would take to fill at the recent rate, starting with
-                 * a 200 ms estimate until we have measured the cadence.
-                 * Ease into catch-up above one screen, reserving a quarter
-                 * of the excess for variation in the next batch. */
-                auto const capacity = 2. * viewport;
-                auto const rate = previous.wheel_rate > 0. ? previous.wheel_rate :
-                        capacity / (200 * G_TIME_SPAN_MILLISECOND);
-                next.wheel_rate = (rate * window + step) / (window + elapsed);
-                auto const budget = capacity - 0.25 * std::max(0., next.distance - viewport);
+                /* The strip holds two screens. Above one screen of pending
+                 * travel, shorten the time budget as the second fills so a
+                 * sustained fast spin can still catch up before clipping. */
+                auto const budget = 2. * viewport - std::max(0., next.distance - viewport);
                 auto const duration = int64_t(budget / next.wheel_rate);
                 next.wheel_duration = std::min(burst, std::max(duration, minimum));
         } else {
