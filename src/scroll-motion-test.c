@@ -502,6 +502,50 @@ viewer_scroll(gconstpointer data)
         gtk_widget_destroy(window);
 }
 
+/* Sample the same frame on both sides of a wheel repaint. A new target
+ * must not change the pixels already on screen, even mid-output. */
+static void
+viewer_transition(gconstpointer data)
+{
+        int direction = GPOINTER_TO_INT(data);
+        VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
+        GtkWidget* widget = GTK_WIDGET(term);
+        vte_terminal_set_xfce_smooth_scroll_output(term, TRUE, 50, 70, 20);
+        vte_terminal_set_xfce_smooth_scroll_wheel(term, TRUE, 9., 155, 200);
+        GtkWidget* window = show(term);
+        int scale = gtk_widget_get_scale_factor(widget);
+        int h = scale * vte_terminal_get_char_height(term);
+        GtkBorder pad;
+        gtk_style_context_get_padding(gtk_widget_get_style_context(widget), GTK_STATE_FLAG_NORMAL, &pad);
+        int x = scale * (pad.left + 60 * vte_terminal_get_char_width(term));
+        vte_terminal_feed(term, "\033[?1049h\033[?25l\033[?1002h\033[?1006h", -1);
+        gint64 start = g_get_monotonic_time();
+        int first = 10, last = first * h;
+        int second = 27;
+        for (int tick = -1; tick <= second + 40; ++tick) {
+                presentation = start + tick * G_USEC_PER_SEC / 180;
+                if (tick == -1 || tick == 0 || tick == second) {
+                        int before = tick < 0 ? last : viewer_position(widget, h, x, pad.top * scale);
+                        if (tick == 0) {
+                                first += 18;
+                        } else if (tick >= 0) {
+                                g_assert_cmpint(before, >, 10 * h);
+                                g_assert_cmpint(before, <, first * h);
+                                scroll(term, direction < 0 ? GDK_SCROLL_UP : GDK_SCROLL_DOWN, 0., FALSE);
+                                first += direction < 0 ? -9 : 9;
+                        }
+                        g_autofree char* frame = viewer_frame(first, TRUE);
+                        vte_terminal_feed(term, frame, -1);
+                        pump(45000);
+                        g_assert_cmpint(viewer_position(widget, h, x, pad.top * scale), ==, before);
+                }
+                last = viewer_position(widget, h, x, pad.top * scale);
+        }
+        g_assert_cmpint(last, ==, first * h);
+        presentation = 0;
+        gtk_widget_destroy(window);
+}
+
 /* A full tmux repaint has no insert/delete command to fall back on. In
  * copy mode the cursor can replace the last character of a line with '$'.
  * Scroll onto that line and back, checking the whole stripe at each step. */
@@ -1122,6 +1166,8 @@ main(int argc, char** argv)
         g_test_add_func("/motion/wheel/steady", steady_wheel);
         g_test_add_data_func("/motion/viewer-wheel/up", GINT_TO_POINTER(-1), viewer_scroll);
         g_test_add_data_func("/motion/viewer-wheel/down", GINT_TO_POINTER(1), viewer_scroll);
+        g_test_add_data_func("/motion/viewer-wheel/from-output", GINT_TO_POINTER(1), viewer_transition);
+        g_test_add_data_func("/motion/viewer-wheel/reverse-output", GINT_TO_POINTER(-1), viewer_transition);
         g_test_add_data_func("/motion/viewer-wheel/tmux-marker", "x$", viewer_marker);
         g_test_add_data_func("/motion/viewer-wheel/edited-last-cell", "xz", viewer_marker);
         g_test_add_data_func("/motion/viewer-wheel/edited-prefix", "z$", viewer_marker);

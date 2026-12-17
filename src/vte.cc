@@ -11551,6 +11551,13 @@ Terminal::retarget_reported_wheel(LiveScrollAnimation& next, GdkFrameClock* cloc
                 return;
 
         auto const& previous = m_live_scroll_animation;
+        if (!previous.wheel_duration) {
+                /* The output spring measures speed per second. The wheel
+                 * curve uses microseconds and starts a fresh duration. */
+                next.velocity /= G_TIME_SPAN_SECOND;
+                next.wheel_tangent = std::clamp(next.velocity * next.wheel_duration, 0., 3. * next.distance);
+                return;
+        }
         auto const elapsed = std::max<int64_t>(next.last_time - previous.last_time, 0);
         auto const step = std::abs(pixels);
         gint64 refresh = 0;
@@ -12062,10 +12069,15 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                         previous.insert_bottom + insert_height == rect.y + rect.height;
                 auto const same_edge = !pending.wheel && rect.x == old.x && rect.width == old.width &&
                         (pending.amount > 0 ? rect.y == old.y : rect.y + rect.height == old.y + old.height);
+                /* A wheel repaint of the same grid can pick up the output
+                 * strip at its current position, even on reversal. Inserts
+                 * and previews have their own clipping and cannot transfer. */
+                auto const wheel_takeover = pending.wheel && !drag && !previous.insert_bottom &&
+                        !previous.footer_height && !previous.reveal_rows;
                 if (handoff) {
                         offset = -offset;
                 } else if (offset && ((!same_edge && !gdk_rectangle_equal(&rect, &old)) ||
-                                      pending.wheel != bool(previous.wheel_duration) ||
+                                      (pending.wheel != bool(previous.wheel_duration) && !wheel_takeover) ||
                                       (!pending.wheel && (offset < 0) != (pending.amount < 0)))) {
                         m_live_scroll_animation = {};
                         offset = 0;
