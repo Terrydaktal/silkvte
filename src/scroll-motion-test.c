@@ -556,6 +556,84 @@ viewer_marker(gconstpointer data)
         gtk_widget_destroy(window);
 }
 
+/* Pi leaves blank rows below its editor when slash completions close.
+ * The first fields of /backend fill that space, then the page scrolls.
+ * tmux can send the whole change as a repaint with no insert command. */
+static void
+framed_report(gconstpointer data)
+{
+        int growth = ABS(GPOINTER_TO_INT(data));
+        gboolean sparse = GPOINTER_TO_INT(data) < 0;
+        int history = 38 - growth;
+        int shift = 11 - growth;
+        VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
+        GtkWidget* widget = GTK_WIDGET(term);
+        vte_terminal_set_xfce_smooth_scroll_output(term, TRUE, 50, 70, 20);
+        GtkWidget* window = show(term);
+        GtkBorder pad;
+        gtk_style_context_get_padding(gtk_widget_get_style_context(widget), GTK_STATE_FLAG_NORMAL, &pad);
+        int scale = gtk_widget_get_scale_factor(widget);
+        int h = scale * vte_terminal_get_char_height(term);
+        int x = scale * (pad.left + vte_terminal_get_char_width(term));
+        int top = scale * pad.top;
+        cairo_surface_t* before = NULL;
+        presentation = g_get_monotonic_time();
+        for (int pass = 0; pass < 2; ++pass) {
+                g_autoptr(GString) frame = g_string_new("\033[?25l\033[?2026h");
+                if (pass && sparse)
+                        g_string_append_printf(frame, "\033[%dS", shift);
+                g_string_append(frame, "\033[H\033[J");
+                for (int i = pass ? shift : 0; i < history; ++i) {
+                        if (!sparse || i % 3 == 1)
+                                g_string_append_printf(frame, "history %d", i);
+                        g_string_append(frame, "\r\n");
+                }
+                if (pass) {
+                        for (int i = 0; i < 11; ++i)
+                                g_string_append_printf(frame, "\033[48;2;255;%d;0m    \033[0m field %d\r\n", i, i);
+                }
+                g_string_append_printf(frame, "\r\n--------------\r\n\r\n--------------\r\nusage\r\nmodel"
+                                       "\033[?2026l\033[%d;1H", pass ? 41 : history + 3);
+                vte_terminal_feed(term, frame->str, frame->len);
+                pump(65000);
+                if (!pass)
+                        before = snapshot(widget);
+        }
+        int travel = 0, drop = 0;
+        gboolean filling = FALSE, scrolling = FALSE;
+        for (int tick = 0; tick < 180; ++tick) {
+                cairo_surface_t* now = snapshot(widget);
+                travel = displacement(before, now, top + shift * h, (history - shift) * h,
+                                      travel, shift * h);
+                g_assert_cmpint(travel, >=, 0);
+                int footer = top + (history + 1) * h;
+                while (drop <= growth * h && memcmp(scanline(before, footer), scanline(now, footer + drop),
+                                                     5 * h * cairo_image_surface_get_stride(now)))
+                        ++drop;
+                g_assert_cmpint(drop, <=, growth * h);
+                if (!tick)
+                        g_assert_cmpint(drop + travel, ==, 0);
+                if (travel)
+                        g_assert_cmpint(drop, ==, growth * h);
+                filling |= drop > 0 && drop < growth * h;
+                scrolling |= travel > 0 && travel < shift * h;
+                for (int y = 0; y < drop + travel; ++y) {
+                        int row = top + history * h - travel + y;
+                        guint32 pixel = ((const guint32*)scanline(now, row))[x];
+                        g_assert_cmphex(pixel & 0xffffff, ==, 0xff0000 | ((y / h) << 8));
+                }
+                cairo_surface_destroy(now);
+                if (travel == shift * h)
+                        break;
+                presentation += 8333;
+        }
+        g_assert_true(filling && scrolling);
+        g_assert_cmpint(travel, ==, shift * h);
+        cairo_surface_destroy(before);
+        presentation = 0;
+        gtk_widget_destroy(window);
+}
+
 /* A second result can arrive before the first has travelled even one row.
  * The unchanged stripe must cross each join without dropping any rows. */
 static void
@@ -1047,5 +1125,8 @@ main(int argc, char** argv)
         g_test_add_data_func("/motion/viewer-wheel/tmux-marker", "x$", viewer_marker);
         g_test_add_data_func("/motion/viewer-wheel/edited-last-cell", "xz", viewer_marker);
         g_test_add_data_func("/motion/viewer-wheel/edited-prefix", "z$", viewer_marker);
+        g_test_add_data_func("/motion/report/short-menu", GINT_TO_POINTER(2), framed_report);
+        g_test_add_data_func("/motion/report/full-menu", GINT_TO_POINTER(6), framed_report);
+        g_test_add_data_func("/motion/report/sparse-scroll", GINT_TO_POINTER(-6), framed_report);
         return g_test_run();
 }

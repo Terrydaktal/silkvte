@@ -4484,6 +4484,27 @@ sparse_transcript_shift(RepaintRows const& before, RepaintRows const& after,
         return shift;
 }
 
+/* A slash completion menu can leave unused rows below Pi's editor. When a
+ * report fills those rows and scrolls history in the same repaint, tmux
+ * need not send an insert command. Measure the descent of both editor
+ * rules so the whole report enters above them. */
+int
+framed_prompt_growth(RepaintRows const& before, RepaintRows const& after,
+                     int rows, int old_cursor, int cursor) noexcept
+{
+        if (old_cursor < 3 || old_cursor < rows / 2 || cursor <= old_cursor || cursor + 2 >= rows)
+                return 0;
+        auto const rule = after[cursor - 1];
+        if (!rule || after[cursor + 1] != rule || before[old_cursor - 1] != rule ||
+            before[old_cursor + 1] != rule || before[old_cursor - 2] || after[cursor - 2] ||
+            !before[old_cursor + 2] || !after[cursor + 2])
+                return 0;
+
+        auto const growth = cursor - old_cursor;
+        return std::all_of(before.begin() + rows - growth, before.begin() + rows,
+                           [](auto row) { return !row; }) ? growth : 0;
+}
+
 /* Pi surrounds its input with matching rules. Above them are one blank,
  * a possibly wrapped activity label and two blanks. When a tool batch is
  * timed, several earlier lines change in the same redraw as the next reply.
@@ -11067,6 +11088,15 @@ Terminal::resolve_output_scroll() noexcept
         auto const previous_bottom = scrolling_up ? previous.rect.height / m_cell_height - 1 : -1;
         auto move = repaint_scroll(*this, before, after, m_row_count, previous_bottom);
         move = framed_prompt_scroll(before, after, m_row_count, cursor_row, move, pending.amount != 0);
+        auto const growth = framed_prompt_growth(before, after, rows, m_output_cursor_before, cursor_row);
+        auto const transcript_bottom = cursor_row - 3; // above the editor rule and its blank separator
+        if (growth && !move.amount)
+                move.amount = sparse_transcript_shift(before, after, transcript_bottom - growth, transcript_bottom);
+        auto const fill_editor_gap = growth && move.amount && !move.top &&
+                move.amount <= transcript_bottom - growth && move.bottom <= transcript_bottom;
+        if (fill_editor_gap)
+                move.bottom = transcript_bottom;
+
         /* At the bottom of the screen a streaming preview can be replaced
          * without moving the prompt. The prompt, status and two blank rows
          * give us a boundary even when a wrap changed every preview line. */
@@ -11227,15 +11257,15 @@ Terminal::resolve_output_scroll() noexcept
                 rect.height <= (move.bottom + 1 - move.top) * m_cell_height &&
                 (fixed_footer(before, after, m_row_count, move.bottom) ||
                  (raised_prompt && move.bottom == last_output));
-        if (move.amount && (page || history_only || !pending.amount ||
+        if (move.amount && (page || history_only || fill_editor_gap || !pending.amount ||
                             (move.top == 0 && (pending.amount < 0 || m_live_scroll_pending_invalid)))) {
                 /* The first result to fill the screen can push the prompt down
                  * and scroll the history up in one paint. The match ends at
                  * the old boundary, but the result fills the newly freed rows
                  * too. tmux may repaint history instead of sending the second
                  * scroll command that would invalidate the pending insert. */
-                int insert_rows = 0;
-                if (lower_insert && (m_live_scroll_pending_invalid || fills_blank_rows) &&
+                int insert_rows = fill_editor_gap ? growth : 0;
+                if (!insert_rows && lower_insert && (m_live_scroll_pending_invalid || fills_blank_rows) &&
                     rect.y == m_border.top + (move.bottom + 1) * m_cell_height &&
                     matches_insert_shift(before, after, m_row_count, move.bottom + 1, -pending.amount)) {
                         if (fills_blank_rows)
