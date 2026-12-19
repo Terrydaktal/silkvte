@@ -842,6 +842,7 @@ public:
         int64_t m_scroll_input_until{};
         int m_live_scroll_last_offset{};
         vte::Freeable<cairo_surface_t> m_live_scroll_frame{};
+        vte::Freeable<cairo_surface_t> m_spare_scroll_strip{};
         bool m_live_scroll_frame_dirty{};
         VteScreen const* m_live_scroll_screen{};
         LiveScrollGeometry m_live_scroll_geometry{};

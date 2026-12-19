@@ -211,7 +211,8 @@ their own scroll distance.
 - **Scrolling under load.** While scrolling, SilkVTE sizes PTY reads to aim
   for about 1.5 ms of processing per batch. A flood of output can take longer
   to drain. The normal byte budget returns when movement stops, with a 50 ms
-  grace period after output scrolls.
+  grace period after output scrolls. The widget reuses image buffers during
+  bursts and releases the spare when the animation finishes.
 - **Full-screen redraws.** Programs such as tmux, Codex and Pi can rewrite
   rows in place. SilkVTE compares the text before and after a repaint to find
   the moving region and leave a stationary prompt or status bar in place.

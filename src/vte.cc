@@ -11469,6 +11469,7 @@ Terminal::reset_live_scroll() noexcept
         m_reported_wheel.direction = 0;
         m_output_before.reset();
         m_live_scroll_frame.reset();
+        m_spare_scroll_strip.reset();
         m_live_scroll_frame_dirty = false;
         m_live_scroll_screen = nullptr;
         m_live_scroll_pending = {};
@@ -12127,7 +12128,15 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                  * as well as the rows leaving at the top. */
                 auto const height = gap ? int(m_row_count) * geometry.cell_height :
                         (std::abs(initial_offset) + geometry.scale - 1) / geometry.scale;
-                auto strip = height > 0 ? make_live_surface(rect.width, height, geometry.scale) : nullptr;
+                // Alternate between two strips during a burst. Only the
+                // requested rows are painted or sampled. A geometry change
+                // discards both images, including their device scale.
+                auto strip = std::move(m_spare_scroll_strip);
+                if (height <= 0)
+                        strip.reset();
+                else if (!strip || cairo_image_surface_get_width(strip.get()) != rect.width * geometry.scale ||
+                         cairo_image_surface_get_height(strip.get()) < height * geometry.scale)
+                        strip = make_live_surface(rect.width, height, geometry.scale);
                 if (strip) {
                         auto const y = initial_offset > 0 ? rect.y : rect.y + rect.height - height;
                         /* Advance unfinished travel before cropping any excess
@@ -12136,6 +12145,8 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                         auto const crop = double(skipped - (offset - source_offset)) / geometry.scale;
                         auto retain = [&](cairo_surface_t* surface, bool highlight) {
                                 auto strip_cr = vte::take_freeable(cairo_create(surface));
+                                cairo_rectangle(strip_cr.get(), 0, 0, rect.width, height);
+                                cairo_clip(strip_cr.get());
                                 cairo_translate(strip_cr.get(), -rect.x, -y - crop);
                                 paint_live_scroll_frame(strip_cr.get(), handoff ? -source_offset : source_offset,
                                                         CAIRO_OPERATOR_SOURCE, retain_extra ? height : 0, highlight);
@@ -12176,6 +12187,7 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                                 auto const speed = std::clamp(2.25 * next.distance / limit, 1., 2.25);
                                 next.output_speed = std::lerp(m_live_scroll_animation.output_speed, speed, 0.25);
                         }
+                        m_spare_scroll_strip = std::move(m_live_scroll_animation.outgoing);
                         m_live_scroll_animation = std::move(next);
                         offset = initial_offset;
                 } else {
@@ -12186,8 +12198,10 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                 m_live_scroll_animation = {};
         }
 
-        if (!offset)
+        if (!offset) {
                 drag.outgoing.reset();
+                m_spare_scroll_strip.reset();
+        }
         /* Fall back to the application's own rendition after release or
          * if we could not retain a matching pair of outgoing strips. */
         if (drag && (offset ? !drag.outgoing : drag.released)) {
