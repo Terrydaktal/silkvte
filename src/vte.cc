@@ -4039,16 +4039,27 @@ repaint_rows(Terminal const& terminal,
              vte::grid::row_t origin,
              int rows,
              int columns,
-             RepaintRows* with_marker = nullptr)
+             RepaintRows* with_marker = nullptr,
+             int* picker_focus = nullptr)
 {
         auto const append = [](uint64_t hash, uint64_t glyph, int col) {
                 return (hash ^ (glyph << 32 | uint32_t(col))) * 1099511628211ULL;
         };
         auto fingerprints = RepaintRows{};
+        if (picker_focus)
+                *picker_focus = -1;
         for (int row = 0; row < rows; ++row) {
                 auto const data = terminal.find_row_data(origin + row);
                 if (!data)
                         continue;
+
+                // A framed list can pin its focus marker to a screen row
+                // while the entries move through it. Keep the marker in the
+                // fingerprint for ordinary transcript and wheel matching.
+                if (picker_focus && *picker_focus < 0 && columns >= 4 && data->len >= columns &&
+                    data->cells[0].c == U'│' && data->cells[2].c == U'›' &&
+                    data->cells[columns - 1].c == U'│')
+                        *picker_focus = row;
 
                 uint64_t hash = 0;
                 for (int col = 0; col < std::min(columns, int(data->len)); ++col) {
@@ -4688,7 +4699,8 @@ Terminal::process_incoming()
             m_live_scroll_frame && m_live_scroll_screen == m_screen && context.m_bottom &&
             m_row_count > repaint_min_distinct_rows && m_row_count <= repaint_max_rows &&
             m_column_count <= repaint_max_columns && live_scroll_allowed()) {
-                m_output_before = repaint_rows(*this, m_screen->insert_delta, m_row_count, m_column_count);
+                m_output_before = repaint_rows(*this, m_screen->insert_delta, m_row_count, m_column_count,
+                                               nullptr, &m_output_focus_before);
                 m_output_cursor_before = int(m_screen->cursor.row - m_screen->insert_delta);
         }
 #endif
@@ -11084,7 +11096,8 @@ Terminal::resolve_output_scroll() noexcept
                 return true;
 
         auto const& before = *m_output_before;
-        auto const after = repaint_rows(*this, m_screen->insert_delta, m_row_count, m_column_count);
+        int focus;
+        auto const after = repaint_rows(*this, m_screen->insert_delta, m_row_count, m_column_count, nullptr, &focus);
         auto& pending = m_live_scroll_pending;
         auto const& rect = pending.rect;
         auto const& previous = m_live_scroll_animation;
@@ -11093,12 +11106,25 @@ Terminal::resolve_output_scroll() noexcept
 
         auto const cursor_row = int(m_screen->cursor.row - m_screen->insert_delta);
         auto const cursor = m_modes_private.DEC_TEXT_CURSOR() ? cursor_row : -1;
+        auto const rows = int(m_row_count);
+        /* In Pi's /context picker the selected item loses its marker and
+         * the next item gains it. These two mismatches split the overlap
+         * into competing runs. Present the list and preview together so
+         * neither half moves independently of the pinned highlight. */
+        if (focus > 1 && focus == m_output_focus_before && focus + 2 < rows &&
+            before[0] && before[0] == after[0] && fixed_footer(before, after, rows, focus) &&
+            has_moving_text(before, after, 1, focus, 2) &&
+            has_moving_text(before, after, focus + 1, rows, 2)) {
+                pending = {};
+                m_live_scroll_pending_invalid = true;
+                return true;
+        }
+
         /* A multiplexer can finish a paint between erasing the tail of
          * a pane and redrawing its controls. Keep the last complete image
          * briefly, including when the erase itself was synchronized.
          * While reserving lines the visible cursor can be anywhere in
          * the erased suffix, well above the old prompt. */
-        auto const rows = int(m_row_count);
         auto const footer_start = rows - 5;
         auto const erase_start = cursor < 0 ? footer_start : std::min(cursor, footer_start);
         auto const occupied = [](auto row) { return row != 0; };

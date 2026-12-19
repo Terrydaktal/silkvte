@@ -636,6 +636,58 @@ viewer_marker(gconstpointer data)
         gtk_widget_destroy(window);
 }
 
+/* Pi's /context picker keeps the highlight centred and updates the
+ * position and preview on every key repeat. A stripe on each row must
+ * show the new item immediately and stay aligned until the next key. */
+static void
+picker_navigation(gconstpointer data)
+{
+        int count = GPOINTER_TO_INT(data);
+        VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
+        vte_terminal_set_xfce_smooth_scroll_output(term, TRUE, 50, 70, 20);
+        GtkWidget* window = show(term);
+        GtkWidget* widget = GTK_WIDGET(term);
+        int scale = gtk_widget_get_scale_factor(widget);
+        int h = scale * vte_terminal_get_char_height(term);
+        GtkBorder pad;
+        gtk_style_context_get_padding(gtk_widget_get_style_context(widget), GTK_STATE_FLAG_NORMAL, &pad);
+        int x = scale * (pad.left + 60 * vte_terminal_get_char_width(term));
+        presentation = g_get_monotonic_time();
+        const int positions[] = {52, 51, 50, 51, 52, 53, 55, 54};
+        for (unsigned i = 0; i < G_N_ELEMENTS(positions); ++i) {
+                int focus = positions[i];
+                g_autoptr(GString) frame = g_string_new("\033[?25l\033[?2026h\033[H╭── List ──╮");
+                g_string_append_printf(frame, "\033[2;1H│ %d / 100 blocks\033[4;1H│     Message", focus);
+                for (int row = 0; row < count; ++row) {
+                        int item = focus - count / 2 + row;
+                        gboolean selected = item == focus;
+                        /* Repeated blocks move the strongest match from
+                         * one side of the selection to the other. */
+                        int label = count % 2 && item % 10 < 4 ? item - item % 10 : item;
+                        g_string_append_printf(frame, "\033[%d;1H│ %s  Item %d\033[60G"
+                                               "\033[48;2;255;%d;0m    \033[0m\033[90G│",
+                                               row + 5, selected ? "\033[44m›" : " ", label, item);
+                }
+                g_string_append_printf(frame, "\033[%d;1H├── Preview %d\033[43;1H│ Keys\033[44;1H╰───╯\033[?2026l",
+                                       count + 5, focus);
+                vte_terminal_feed(term, frame->str, frame->len);
+                pump(45000);
+                for (int tick = 0; tick < 6; ++tick) {
+                        cairo_surface_t* actual = snapshot(widget);
+                        for (int y = 0; y < count * h; ++y) {
+                                int item = focus - count / 2 + y / h;
+                                int line = pad.top * scale + 4 * h + y;
+                                guint32 pixel = ((const guint32*)scanline(actual, line))[x];
+                                g_assert_cmphex(pixel & 0xffffff, ==, 0xff0000 | (item << 8));
+                        }
+                        cairo_surface_destroy(actual);
+                        presentation += 5556;
+                }
+        }
+        presentation = 0;
+        gtk_widget_destroy(window);
+}
+
 /* Pi leaves blank rows below its editor when slash completions close.
  * The first fields of /backend fill that space, then the page scrolls.
  * tmux can send the whole change as a repaint with no insert command. */
@@ -1213,5 +1265,7 @@ main(int argc, char** argv)
         g_test_add_data_func("/motion/report/short-menu", GINT_TO_POINTER(2), framed_report);
         g_test_add_data_func("/motion/report/full-menu", GINT_TO_POINTER(6), framed_report);
         g_test_add_data_func("/motion/report/sparse-scroll", GINT_TO_POINTER(-6), framed_report);
+        g_test_add_data_func("/motion/picker/even", GINT_TO_POINTER(28), picker_navigation);
+        g_test_add_data_func("/motion/picker/odd", GINT_TO_POINTER(29), picker_navigation);
         return g_test_run();
 }

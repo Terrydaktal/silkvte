@@ -830,6 +830,7 @@ public:
         unsigned int m_live_scroll_backlog_rows{8};
         std::optional<RepaintRows> m_output_before{};
         int m_output_cursor_before{-1};
+        int m_output_focus_before{-1};
         vte::glib::Timer m_sync_timeout{[this] {
                 finish_synchronized_output(false);
                 return false;
