@@ -847,6 +847,11 @@ public:
         uint64_t m_trace_bytes{};
         int m_live_scroll_last_offset{};
         vte::Freeable<cairo_surface_t> m_live_scroll_frame{};
+        struct LiveScrollRow {
+                std::vector<VteCell> cells;
+                bool reusable{};
+        };
+        std::vector<LiveScrollRow> m_live_scroll_rows{};
         vte::Freeable<cairo_surface_t> m_spare_scroll_strip{};
         bool m_live_scroll_frame_dirty{};
         VteScreen const* m_live_scroll_screen{};
@@ -1284,6 +1289,12 @@ public:
                                 int blink_timeout_ms) noexcept;
 
         void draw(cairo_region_t const* region) noexcept;
+        void invalidate_live_scroll_rows() noexcept
+        {
+#if VTE_GTK == 3
+                m_live_scroll_rows.clear();
+#endif
+        }
 #if VTE_GTK == 3
         void set_synchronized_output(bool enabled) noexcept;
         void finish_synchronized_output(bool complete) noexcept;
@@ -1296,7 +1307,8 @@ public:
         bool resolve_output_scroll() noexcept;
         void request_live_scroll_tick() noexcept;
         bool prepare_live_scroll_frame() noexcept;
-        void render_live_scroll_frame() noexcept;
+        void clip_live_scroll_damage(cairo_t* cr, int shift) noexcept;
+        void render_live_scroll_frame(int shift = 0) noexcept;
         void queue_live_scroll(int top, int bottom, int left, int right, int amount) noexcept;
         void reset_live_scroll() noexcept;
         int live_scroll_backlog_pixels() const noexcept;

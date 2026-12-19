@@ -107,6 +107,9 @@ public:
         bool vis_is_rtl(vte::grid::column_t col) const;
         vteunistr vis_get_shaped_char(vte::grid::column_t col, vteunistr s) const;
 
+        /* No reordering or contextual shaping from the surrounding paragraph. */
+        bool is_trivial() const noexcept { return !m_width && !m_base_rtl; }
+
         /* Whether the line's base direction is RTL. */
         inline constexpr bool base_is_rtl() const noexcept { return m_base_rtl; }
 

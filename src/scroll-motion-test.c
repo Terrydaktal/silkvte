@@ -527,6 +527,65 @@ viewer_grouped_scroll(gconstpointer data)
         viewer_scroll_run(GPOINTER_TO_INT(data), reports, G_N_ELEMENTS(reports), 9);
 }
 
+/* Compare the updated grid with a fresh raster of the same terminal.
+ * The highlight stays on row 20 while the underlying text moves both ways.
+ * Its colours, the background of a space and the cursor are deliberately
+ * invisible to the scroll matcher's text fingerprints. */
+static void
+viewer_row_damage(void)
+{
+        VteTerminal* cached = VTE_TERMINAL(vte_terminal_new());
+        vte_terminal_set_xfce_smooth_scroll_output(cached, TRUE, 50, 70, 20);
+        vte_terminal_set_xfce_smooth_scroll_wheel(cached, TRUE, 9., 155, 200);
+        GtkWidget* window = show(cached);
+        const char* setup = "\033[?1049h\033[?1002h\033[?1006h";
+        vte_terminal_feed(cached, setup, -1);
+        presentation = g_get_monotonic_time();
+        for (int step = 0; step < 8; ++step) {
+                g_autoptr(GString) text = g_string_new("");
+                if (step < 3) {
+                        if (step)
+                                scroll(cached, step == 1 ? GDK_SCROLL_DOWN : GDK_SCROLL_UP, 0., FALSE);
+                        for (int r = 1; r <= 44; ++r)
+                                g_string_append_printf(text, "\033[%d;1H\033[2K%srow %02d\033[0m"
+                                                       "\033[34G%s \033[0m", r,
+                                                       r == 20 ? "\033[1;7m" : "",
+                                                       r + (step == 1 ? 9 : 0),
+                                                       r == 27 ? "\033[44m" : "");
+                        g_string_append_printf(text, "\033[?25h\033[%d;3H", 5 + step);
+                } else if (step == 3) {
+                        g_string_append(text, "\033[?25l\033[27;34H\033[42m \033[0m");
+                } else if (step == 4) {
+                        g_string_append(text, "\033[18;5H\033[4mZ\033[0m");
+                } else if (step == 5) {
+                        GdkRGBA fg = {0.8, 0.4, 0.1, 1.};
+                        vte_terminal_set_color_foreground(cached, &fg);
+                } else if (step == 6) {
+                        vte_terminal_select_all(cached);
+                } else {
+                        vte_terminal_unselect_all(cached);
+                }
+                if (text->len)
+                        vte_terminal_feed(cached, text->str, text->len);
+                pump(50000);
+                cairo_surface_destroy(snapshot(GTK_WIDGET(cached)));
+                presentation += 500000;
+                cairo_surface_t* actual = snapshot(GTK_WIDGET(cached));
+                /* Drop both the raster and the row cache. The full paint
+                 * also supplies the starting image for the next update. */
+                vte_terminal_set_xfce_smooth_scroll_output(cached, FALSE, 50, 70, 20);
+                vte_terminal_set_xfce_smooth_scroll_output(cached, TRUE, 50, 70, 20);
+                cairo_surface_t* expected = snapshot(GTK_WIDGET(cached));
+                int height = cairo_image_surface_get_height(expected);
+                g_test_message("Comparing viewer update %d", step);
+                g_assert_cmpint(displacement(expected, actual, 0, height, 0, 0), ==, 0);
+                cairo_surface_destroy(actual);
+                cairo_surface_destroy(expected);
+        }
+        presentation = 0;
+        gtk_widget_destroy(window);
+}
+
 /* Sample the same frame on both sides of a wheel repaint. A new target
  * must not change the pixels already on screen, even mid-output. */
 static void
@@ -1256,6 +1315,7 @@ main(int argc, char** argv)
         g_test_add_data_func("/motion/viewer-wheel/down", GINT_TO_POINTER(1), viewer_scroll);
         g_test_add_data_func("/motion/viewer-wheel/grouped-down", GINT_TO_POINTER(1), viewer_grouped_scroll);
         g_test_add_data_func("/motion/viewer-wheel/grouped-up", GINT_TO_POINTER(-1), viewer_grouped_scroll);
+        g_test_add_func("/motion/viewer-wheel/row-damage", viewer_row_damage);
         g_test_add_data_func("/motion/viewer-wheel/from-output", GINT_TO_POINTER(1), viewer_transition);
         g_test_add_data_func("/motion/viewer-wheel/reverse-output", GINT_TO_POINTER(-1), viewer_transition);
         g_test_add_data_func("/motion/viewer-wheel/late-frame", NULL, viewer_transition);

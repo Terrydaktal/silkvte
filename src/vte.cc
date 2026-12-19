@@ -2328,6 +2328,7 @@ Terminal::set_color(int entry,
         }
         palette_color->sources[source].is_set = TRUE;
         palette_color->sources[source].color = proposed;
+        invalidate_live_scroll_rows();
 
         if (source_ == ColorSource::API &&
             (entry == VTE_DEFAULT_FG || entry == VTE_DEFAULT_BG)) {
@@ -2371,6 +2372,7 @@ Terminal::reset_color(int entry,
                 return;
         }
         palette_color->sources[source].is_set = FALSE;
+        invalidate_live_scroll_rows();
 
         if (source_ == ColorSource::API &&
             (entry == VTE_DEFAULT_FG || entry == VTE_DEFAULT_BG)) {
@@ -2406,6 +2408,7 @@ Terminal::set_background_alpha(double alpha)
         _vte_debug_print(vte::debug::category::MISC,
                          "Setting background alpha to {:.3f}", alpha);
         m_background_alpha = alpha;
+        invalidate_live_scroll_rows();
 
         invalidate_all();
 
@@ -8637,6 +8640,7 @@ Terminal::ensure_font()
                         update_font_desc();
 		}
 		if (m_fontdirty) {
+                        invalidate_live_scroll_rows();
                         int cell_width_unscaled, cell_height_unscaled;
                         int cell_width, cell_height;
                         int char_ascent, char_descent;
@@ -11499,6 +11503,7 @@ Terminal::reset_live_scroll() noexcept
         m_reported_wheel.direction = 0;
         m_output_before.reset();
         m_live_scroll_frame.reset();
+        invalidate_live_scroll_rows();
         m_spare_scroll_strip.reset();
         m_live_scroll_frame_dirty = false;
         m_live_scroll_screen = nullptr;
@@ -12019,13 +12024,100 @@ Terminal::prepare_live_reveal(LiveScrollAnimation& next, LiveScrollOperation con
         }
 }
 
+/* The wheel matcher deliberately ignores style. For pixel reuse we need the
+ * actual cells of the last rendered grid, including colours and blank cells.
+ * The outgoing strip has already sampled the old frame at this point. */
 void
-Terminal::render_live_scroll_frame() noexcept
+Terminal::clip_live_scroll_damage(cairo_t* cr, int shift) noexcept
+{
+        auto const& g = m_live_scroll_geometry;
+        auto const rows = int(m_row_count);
+        auto const first = first_displayed_row();
+        if (rows < 3 || rows > repaint_max_rows || m_column_count > repaint_max_columns ||
+            first != m_screen->insert_delta || row_to_pixel(first) != 0 ||
+            last_displayed_row() != first + rows - 1 ||
+            g.border_top < 0 || g.border_top + rows * g.cell_height > g.height ||
+            !m_clear_background || m_modes_private.DEC_REVERSE_IMAGE() ||
+            m_selection_resolved || m_wheel_drag || m_hyperlink_hover_idx ||
+            regex_match_has_current() || !m_im_preedit.empty() || m_text_to_blink) {
+                invalidate_live_scroll_rows();
+                return;
+        }
+
+        auto& cache = m_live_scroll_rows;
+        bool const reuse = int(cache.size()) == rows && std::abs(shift) < rows;
+        cache.resize(rows);
+        if (reuse && shift)
+                std::rotate(cache.begin(), cache.begin() + (shift > 0 ? shift : rows + shift), cache.end());
+
+        ringview_update();
+        std::array<bool, repaint_max_rows> changed{};
+        for (int i = 0; i < rows; ++i) {
+                auto& old = cache[i];
+                auto const row = first + i;
+                auto const data = find_row_data(row);
+                auto const len = data ? std::min(int(data->len), int(m_column_count)) : 0;
+                // Repaint both the previous and current cursor, even for a blink.
+                bool const stable = !(m_modes_private.DEC_TEXT_CURSOR() && row == m_screen->cursor.row) &&
+                                    m_ringview.get_bidirow(row)->is_trivial();
+                bool const same = int(old.cells.size()) == len &&
+                        (!len || !memcmp(old.cells.data(), data->cells, len * sizeof(VteCell)));
+                changed[i] = !same || !old.reusable || !stable || i + shift < 0 || i + shift >= rows;
+                if (!same) {
+                        if (len)
+                                old.cells.assign(data->cells, data->cells + len);
+                        else
+                                old.cells.clear();
+                }
+                old.reusable = stable;
+        }
+        if (!reuse)
+                return;
+
+        // The adjacent glyphs and the cursor outline can cross a row boundary.
+        // A translated edge also has a different neighbour outside the viewport.
+        auto dirty = [&](int i) {
+                return changed[i] || (i ? changed[i - 1] : shift != 0) ||
+                       (i + 1 < rows ? changed[i + 1] : shift != 0);
+        };
+        int top = 0;
+        for (int i = 0; i < rows; ) {
+                if (dirty(i)) {
+                        ++i;
+                        continue;
+                }
+                auto const y = g.border_top + i * g.cell_height;
+                cairo_rectangle(cr, 0, top, g.width, y - top);
+                while (i < rows && !dirty(i))
+                        ++i;
+                top = g.border_top + i * g.cell_height;
+        }
+        if (!top)
+                return;
+
+        if (shift) {
+                auto* surface = cairo_get_target(cr);
+                cairo_surface_flush(surface);
+                auto* pixels = cairo_image_surface_get_data(surface);
+                auto const stride = cairo_image_surface_get_stride(surface);
+                auto const dy = shift * g.cell_height * g.scale;
+                auto const y = g.border_top * g.scale + std::max(0, -dy);
+                auto const height = rows * g.cell_height * g.scale - std::abs(dy);
+                memmove(pixels + y * stride, pixels + (y + dy) * stride, height * stride);
+                cairo_surface_mark_dirty(surface);
+        }
+        cairo_rectangle(cr, 0, top, g.width, g.height - top);
+        cairo_clip(cr);
+}
+
+void
+Terminal::render_live_scroll_frame(int shift) noexcept
 {
         if (!std::exchange(m_live_scroll_frame_dirty, false))
                 return;
-        auto render = [this](cairo_surface_t* surface) {
+        auto render = [this, shift](cairo_surface_t* surface) {
                 auto frame_cr = vte::take_freeable(cairo_create(surface));
+                clip_live_scroll_damage(frame_cr.get(), shift);
                 if (!m_clear_background) {
                         cairo_set_operator(frame_cr.get(), CAIRO_OPERATOR_CLEAR);
                         cairo_paint(frame_cr.get());
@@ -12238,7 +12330,7 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                 drag = {};
                 m_live_scroll_frame_dirty = true;
         }
-        render_live_scroll_frame();
+        render_live_scroll_frame(pending.wheel ? pending.amount : 0);
         present_live_scroll_frame(cr, offset, m_clear_background ? CAIRO_OPERATOR_SOURCE : CAIRO_OPERATOR_OVER);
         m_live_scroll_last_offset = offset;
 
@@ -12913,6 +13005,7 @@ Terminal::set_allow_bold(bool setting)
                 return false;
 
 	m_allow_bold = setting;
+        invalidate_live_scroll_rows();
 	invalidate_all();
 
         return true;
@@ -12925,6 +13018,7 @@ Terminal::set_bold_is_bright(bool setting)
                 return false;
 
 	m_bold_is_bright = setting;
+        invalidate_live_scroll_rows();
 
         /* Need to re-sanitise the font description to ensure bold is distinct. */
         update_font_desc();
@@ -12950,6 +13044,7 @@ Terminal::set_allow_hyperlink(bool setting)
         }
 
         m_allow_hyperlink = setting;
+        invalidate_live_scroll_rows();
         invalidate_all();
 
         return true;
@@ -13317,6 +13412,7 @@ Terminal::reset(bool clear_tabstops,
 	/* Reset the color palette. Only the 256 indexed colors, not the special ones, as per xterm. */
 	for (int i = 0; i < 256; i++)
 		m_palette[i].sources[std::to_underlying(color_palette::ColorSource::Escape)].is_set = false;
+        invalidate_live_scroll_rows();
 	/* Reset the default attributes.  Reset the alternate attribute because
 	 * it's not a real attribute, but we need to treat it as one here. */
         m_defaults = m_color_defaults = basic_cell;
