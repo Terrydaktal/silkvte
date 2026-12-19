@@ -548,8 +548,9 @@ viewer_transition(gconstpointer data)
         int first = 10, last = first * h;
         int second = direction ? 27 : 3;
         for (int tick = -1; tick <= second + 40; ++tick) {
-                /* Miss three presentations in an ongoing 180 Hz burst. */
-                if (!direction && tick >= 10 && tick <= 12)
+                /* Miss three presentations in an ongoing 180 Hz burst,
+                 * then two adjacent late frames after recovery. */
+                if (!direction && ((tick >= 10 && tick <= 12) || tick == 21 || tick == 23))
                         continue;
                 presentation = start + tick * G_USEC_PER_SEC / 180;
                 if (tick == -1 || tick == 0 || tick == second) {

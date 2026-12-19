@@ -592,6 +592,7 @@ public:
         double m_mouse_scroll_wheel_remainder{0.0};
         double m_mouse_scroll_start_tangent{0.0};
         double m_mouse_scroll_velocity{0.0};
+        WheelTiming m_mouse_wheel_timing{};
         bool m_mouse_scroll_interrupted{false};
         bool mouse_scroll_animation_active() const noexcept { return m_mouse_scroll_tick_id != 0; }
         void stop_mouse_scroll_animation(bool settle = false);
@@ -774,9 +775,7 @@ public:
                 int64_t wheel_duration{};
                 double wheel_tangent{};
                 double wheel_rate{};  // confirmed movement in device pixels per microsecond
-                int64_t wheel_frame_time{};
-                int64_t wheel_interval{};
-                int64_t wheel_delay{};
+                WheelTiming timing{};
                 double output_speed{1.};
                 int reveal_rows{};
                 int padding_rows{};
@@ -790,8 +789,6 @@ public:
                 int insert_bottom{};  // final top of the displaced prompt, in widget coordinates
                 int insert_mask{};    // replaced preview above the old prompt, in device pixels
                 int footer_height{};  // prompt moves down before the first upward scroll
-
-                double wheel_progress(int64_t now) noexcept;
 
                 int remaining_mask(int offset) const noexcept
                 {

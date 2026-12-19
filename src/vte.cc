@@ -11482,32 +11482,6 @@ Terminal::live_scroll_backlog_pixels() const noexcept
         return int(m_live_scroll_backlog_rows) * m_live_scroll_geometry.cell_height * m_live_scroll_geometry.scale;
 }
 
-double
-Terminal::LiveScrollAnimation::wheel_progress(int64_t now) noexcept
-{
-        /* A tick and its draw share a timestamp. Advance once, using the
-         * observed frame spacing so a steady slower display keeps its pace. */
-        auto const last = std::max(last_time, wheel_frame_time);
-        auto const elapsed = std::max(now, last) - last_time;
-        if (elapsed >= wheel_duration)
-                return 1.;
-
-        if (now > last) {
-                auto const delta = now - last;
-                /* After a missed frame, advance by 1.25 intervals and spread
-                 * up to three deferred intervals over the following draws.
-                 * Taper the delay to zero by the original end time. */
-                if (wheel_interval && delta > wheel_interval * 3 / 2)
-                        wheel_delay = std::min(3 * wheel_interval, wheel_delay + delta - wheel_interval * 5 / 4);
-                else
-                        wheel_delay = std::max<int64_t>(0, wheel_delay - delta / 4);
-                wheel_delay = std::min(wheel_delay, (wheel_duration - elapsed) / 2);
-                wheel_interval = delta;
-                wheel_frame_time = now;
-        }
-        return double(elapsed - wheel_delay) / wheel_duration;
-}
-
 int
 Terminal::live_scroll_offset(int64_t now) noexcept
 {
@@ -11518,7 +11492,7 @@ Terminal::live_scroll_offset(int64_t now) noexcept
                 return 0;
 
         if (animation.wheel_duration) {
-                auto const progress = animation.wheel_progress(now);
+                auto const progress = animation.timing.progress(animation.last_time, animation.wheel_duration, now);
                 auto const remaining = 1. - progress;
                 auto const start = std::abs(animation.strip_offset);
                 auto const tangent = animation.wheel_tangent;
@@ -11573,6 +11547,7 @@ Terminal::retarget_reported_wheel(LiveScrollAnimation& next, GdkFrameClock* cloc
 {
         /* A single notch always gets the configured duration. */
         next.wheel_duration = m_mouse_scroll_wheel_duration;
+        next.timing.frame = next.last_time;
         if (!offset)
                 return;
 
@@ -11584,7 +11559,8 @@ Terminal::retarget_reported_wheel(LiveScrollAnimation& next, GdkFrameClock* cloc
                 next.wheel_tangent = std::clamp(next.velocity * next.wheel_duration, 0., 3. * next.distance);
                 return;
         }
-        next.wheel_interval = previous.wheel_interval;
+        next.timing = previous.timing;
+        next.timing.retarget();
         auto const elapsed = std::max<int64_t>(next.last_time - previous.last_time, 0);
         auto const step = std::abs(pixels);
         gint64 refresh = 0;
@@ -12541,6 +12517,7 @@ Terminal::mouse_scroll_animation_tick(gint64 now)
 
                 m_mouse_scroll_settle_time = 0;
                 m_mouse_scroll_start_time = now;
+                m_mouse_wheel_timing = {};
                 m_mouse_scroll_duration = m_mouse_scroll_gesture_settle_duration;
                 m_mouse_scroll_start = m_screen->scroll_delta;
                 m_mouse_scroll_start_tangent = 0.;
@@ -12557,7 +12534,7 @@ Terminal::mouse_scroll_animation_tick(gint64 now)
                 return false;
         }
 
-        auto const progress = double(std::max(gint64{0}, elapsed)) / duration;
+        auto const progress = m_mouse_wheel_timing.progress(m_mouse_scroll_start_time, duration, now);
         auto const remaining = 1. - progress;
         auto const distance = target - m_mouse_scroll_start;
         auto const tangent = m_mouse_scroll_start_tangent;
@@ -12611,6 +12588,10 @@ Terminal::smooth_history_scroll(vte::platform::ScrollEvent const& event, double 
                 }
                 m_mouse_scroll_settle_time = 0;
                 m_mouse_scroll_start_time = now;
+                if (continuing)
+                        m_mouse_wheel_timing.retarget();
+                else
+                        m_mouse_wheel_timing = {};
                 m_mouse_scroll_duration = duration;
                 m_mouse_scroll_start = current;
                 m_mouse_scroll_target = target;

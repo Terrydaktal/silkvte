@@ -27,10 +27,61 @@ input_budget()
         g_assert_cmpuint(budget.limit(false), >, 1000000);
 }
 
+static void
+missed_frames()
+{
+        WheelTiming timing{};
+        int64_t const start = 1000000;
+        int64_t const duration = 155000;
+        timing.frame = start;
+        auto sample = [&](int tick) {
+                auto const now = start + tick * 5556;
+                auto const p = timing.progress(start, duration, now);
+                g_assert_cmpfloat_with_epsilon(timing.progress(start, duration, now), p, 1e-12);
+                g_assert_cmpfloat_with_epsilon(timing.progress(start, duration, now - 1), p, 1e-12);
+                return p * duration;
+        };
+
+        for (int i = 1; i <= 5; ++i)
+                g_assert_cmpfloat_with_epsilon(sample(i), i * 5556, 0.1);
+        auto const first = sample(7);
+        auto const second = sample(9);
+        // Two adjacent late frames should both be softened. The old
+        // single-interval estimate took the second gap as normal.
+        g_assert_cmpfloat_with_epsilon(first - 5 * 5556, 6945, 0.1);
+        g_assert_cmpfloat_with_epsilon(second - first, 6945, 0.1);
+
+        auto last = second;
+        for (int i = 11; i < 28; i += 2) {
+                auto const p = sample(i);
+                g_assert_cmpfloat(p, >, last);
+                last = p;
+        }
+        g_assert_cmpint(timing.delay, ==, 0);
+        g_assert_cmpfloat_with_epsilon(sample(28), duration, 0.1);
+}
+
+static void
+retarget()
+{
+        WheelTiming timing{};
+        timing.frame = 10000;
+        timing.progress(10000, 155000, 16000);
+        timing.progress(10000, 155000, 34000);
+        g_assert_cmpint(timing.delay, >, 0);
+        timing.retarget();
+        g_assert_cmpfloat_with_epsilon(timing.progress(34000, 155000, 34000), 0., 1e-12);
+        // The cadence survives a new wheel target.
+        auto const p = timing.progress(34000, 155000, 52000);
+        g_assert_cmpfloat_with_epsilon(p * 155000, 7500, 0.1);
+}
+
 int
 main(int argc, char** argv)
 {
         g_test_init(&argc, &argv, nullptr);
         g_test_add_func("/scroll/input-budget", input_budget);
+        g_test_add_func("/scroll/missed-frames", missed_frames);
+        g_test_add_func("/scroll/retarget", retarget);
         return g_test_run();
 }

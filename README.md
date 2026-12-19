@@ -205,7 +205,9 @@ their own scroll distance.
   redraw can briefly exceed that limit so the start of the change stays visible.
 - **Wheel and touchpad.** Fractional wheel steps accumulate across clicks.
   Rapid input extends the current movement. Reversing the wheel first cancels
-  the distance still waiting to be shown.
+  the distance still waiting to be shown. Wheel animations use the median
+  of five recent frame intervals to spread recovery from a late frame over
+  subsequent draws.
 - **Scrolling under load.** While scrolling, SilkVTE sizes PTY reads to aim
   for about 1.5 ms of processing per batch. A flood of output can take longer
   to drain. The normal byte budget returns when movement stops, with a 50 ms

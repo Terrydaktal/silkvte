@@ -37,4 +37,50 @@ struct InputBudget {
         }
 };
 
+struct WheelTiming {
+        std::array<int64_t, 5> intervals{};
+        unsigned index{};
+        int64_t frame{};
+        int64_t delay{};
+
+        // Keep the observed cadence when retargeting, but the new curve
+        // already starts at the visible position and owes no extra time.
+        void retarget() noexcept { delay = 0; }
+
+        double progress(int64_t start, int64_t duration, int64_t now) noexcept
+        {
+                auto const last = std::max(start, frame);
+                auto const elapsed = std::max(now, last) - start;
+                if (elapsed >= duration)
+                        return 1.;
+
+                if (now > last) {
+                        auto const delta = now - last;
+                        // A native wheel event may arrive partway through a
+                        // frame. Measure whole frames, not that first fraction.
+                        if (intervals[0]) {
+                                auto sorted = intervals;
+                                std::sort(sorted.begin(), sorted.end());
+                                auto const interval = sorted[2];
+                                // Ignore isolated late frames when estimating
+                                // cadence, but adapt to a sustained rate change.
+                                if (delta > interval * 3 / 2)
+                                        delay = std::min(3 * interval, delay + delta - interval * 5 / 4);
+                                else
+                                        delay = std::max<int64_t>(0, delay - delta / 4);
+                                delay = std::min(delay, (duration - elapsed) / 2);
+                        }
+                        if (frame) {
+                                auto const sample = now - frame;
+                                if (!intervals[0])
+                                        intervals.fill(sample);
+                                intervals[index] = sample;
+                                index = (index + 1) % intervals.size();
+                        }
+                        frame = now;
+                }
+                return double(elapsed - delay) / duration;
+        }
+};
+
 } // namespace vte::terminal
