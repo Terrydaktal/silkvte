@@ -9164,6 +9164,10 @@ Terminal::Terminal(vte::platform::Widget* w,
                                            FALSE /* clear */,
                                            sizeof(cairo_rectangle_int_t),
                                            32 /* preallocated size */);
+        if (g_strcmp0(g_getenv("VTE_SCROLL_TIMING"), "1") == 0) {
+                static unsigned next_id{};
+                m_scroll_trace_id = ++next_id;
+        }
 #endif
 
 	/* Set up dummy metrics, value != 0 to avoid division by 0 */
@@ -12257,7 +12261,7 @@ void
 Terminal::widget_draw(cairo_t* cr) noexcept
 {
         auto const active = m_live_scroll_tick || mouse_scroll_animation_active();
-        if (!active) {
+        if (!active && !m_scroll_trace_id) {
                 draw_frame(cr);
                 return;
         }
@@ -12271,7 +12275,35 @@ Terminal::widget_draw(cairo_t* cr) noexcept
         auto const frame = gdk_frame_clock_get_frame_time(clock);
         gint64 refresh = 0;
         gdk_frame_clock_get_refresh_info(clock, frame, &refresh, nullptr);
-        m_scroll_pacing.painted(frame, refresh, cost);
+        if (active)
+                m_scroll_pacing.painted(frame, refresh, cost);
+        if (!m_scroll_trace_id)
+                return;
+
+        // Presentation feedback can arrive several draws late. Keep its
+        // frame number separate from the one currently being painted.
+        auto const id = gdk_frame_clock_get_frame_counter(clock);
+        auto const first = gdk_frame_clock_get_history_start(clock);
+        gint64 presented = 0, completed = -1;
+        for (auto i = id - 1; i >= first; --i) {
+                auto* timings = gdk_frame_clock_get_timings(clock, i);
+                if (timings && gdk_frame_timings_get_complete(timings)) {
+                        presented = gdk_frame_timings_get_presentation_time(timings);
+                        completed = i;
+                        break;
+                }
+        }
+        auto const motion = mouse_scroll_animation_active() ? "history" :
+                m_live_scroll_animation.wheel_duration ? "wheel" : m_live_scroll_tick ? "output" : "idle";
+        g_printerr("silkvte pid=%d terminal=%u motion=%s frame=%" G_GINT64_FORMAT " frame_us=%" G_GINT64_FORMAT
+                   " refresh_us=%" G_GINT64_FORMAT " draw_start_us=%" G_GINT64_FORMAT
+                   " draw_us=%" G_GINT64_FORMAT " process_us=%" G_GINT64_FORMAT
+                   " bytes=%" G_GUINT64_FORMAT " budget=%u offset=%d half_rate=%d"
+                   " completed=%" G_GINT64_FORMAT " presented_us=%" G_GINT64_FORMAT "\n",
+                   int(getpid()), m_scroll_trace_id, motion, id, frame, refresh, start, cost,
+                   std::exchange(m_trace_process_us, 0),
+                   std::exchange(m_trace_bytes, 0), m_input_budget.limit(scroll_input_active()),
+                   m_live_scroll_last_offset, m_scroll_pacing.half_rate, completed, presented);
 }
 
 void
@@ -13617,6 +13649,10 @@ Terminal::time_process_incoming()
         // pending strip and leaving no animation tick between batches.
         if (m_live_scroll_pending.amount || m_live_scroll_pending_invalid)
                 m_scroll_input_until = end + 50 * G_TIME_SPAN_MILLISECOND;
+        if (m_scroll_trace_id) {
+                m_trace_process_us += end - start;
+                m_trace_bytes += m_input_bytes;
+        }
 #endif
 }
 

@@ -243,6 +243,23 @@ your terminal version, X11 or Wayland, refresh rate and whether tmux was
 running. Describe whether the jump occurred during live output, wheel input
 or a touchpad gesture. A short recording with private text removed helps.
 
+For GTK 3 timing diagnostics, start a new terminal process with
+`VTE_SCROLL_TIMING=1`. For example, if your Xfce Terminal uses SilkVTE,
+run a short session with stderr redirected to a file.
+
+```sh
+VTE_SCROLL_TIMING=1 xfce4-terminal --disable-server 2>silkvte-timing.log
+```
+
+Each `silkvte` line identifies the process, terminal, motion and GTK frame.
+`process_us` measures input processing since the last draw, `budget` is the
+current PTY read limit in bytes, and `draw_us` measures the widget paint.
+Compare `frame_us` with `draw_start_us` and `refresh_us` to look for delayed
+draws. `presented_us` belongs to the earlier frame named by `completed`.
+Zero means GTK supplied no presentation timestamp. Timing lines contain
+no terminal text. Check the file for unrelated stderr messages before
+sharing it. Leave tracing off for normal use as writing logs can affect timing.
+
 ## Development
 
 From the SilkVTE checkout, run the native tests after compiling the demo.

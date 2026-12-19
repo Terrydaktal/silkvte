@@ -5,6 +5,9 @@
 /.cache/
 __pycache__/
 
+# Local scroll timing capture from the README.
+silkvte-timing.log
+
 # Meson's downloaded subprojects and local state.
 /subprojects/.wraplock
 /subprojects/packagecache/

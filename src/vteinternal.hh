@@ -841,6 +841,9 @@ public:
         unsigned int m_live_scroll_tick{};
         int64_t m_scroll_input_until{};
         ScrollPacing m_scroll_pacing{};
+        unsigned m_scroll_trace_id{};
+        int64_t m_trace_process_us{};
+        uint64_t m_trace_bytes{};
         int m_live_scroll_last_offset{};
         vte::Freeable<cairo_surface_t> m_live_scroll_frame{};
         vte::Freeable<cairo_surface_t> m_spare_scroll_strip{};
