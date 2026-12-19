@@ -12229,7 +12229,10 @@ Terminal::request_live_scroll_tick() noexcept
                                         gtk_widget_queue_draw(widget);
                                         return G_SOURCE_CONTINUE;
                                 }
-                                auto const next_offset = terminal.live_scroll_offset(gdk_frame_clock_get_frame_time(clock));
+                                auto const now = gdk_frame_clock_get_frame_time(clock);
+                                auto const next_offset = terminal.live_scroll_offset(now);
+                                if (next_offset && !terminal.m_live_scroll_frame_dirty && terminal.m_scroll_pacing.defer(now))
+                                        return G_SOURCE_CONTINUE;
                                 if (next_offset != terminal.m_live_scroll_last_offset) {
                                         auto const& animation = terminal.m_live_scroll_animation;
                                         auto rect = animation.paint_rect(terminal.m_live_scroll_geometry.cell_height);
@@ -12252,6 +12255,27 @@ Terminal::request_live_scroll_tick() noexcept
 
 void
 Terminal::widget_draw(cairo_t* cr) noexcept
+{
+        auto const active = m_live_scroll_tick || mouse_scroll_animation_active();
+        if (!active) {
+                draw_frame(cr);
+                return;
+        }
+
+        auto const start = g_get_monotonic_time();
+        draw_frame(cr);
+        auto const cost = g_get_monotonic_time() - start;
+        auto* clock = gtk_widget_get_frame_clock(m_widget);
+        if (!clock)
+                return;
+        auto const frame = gdk_frame_clock_get_frame_time(clock);
+        gint64 refresh = 0;
+        gdk_frame_clock_get_refresh_info(clock, frame, &refresh, nullptr);
+        m_scroll_pacing.painted(frame, refresh, cost);
+}
+
+void
+Terminal::draw_frame(cairo_t* cr) noexcept
 {
 #if VTE_DEBUG
         _VTE_DEBUG_IF(vte::debug::category::UPDATES) do {
@@ -12549,6 +12573,10 @@ Terminal::mouse_scroll_animation_tick(gint64 now)
         }
 
         auto const progress = m_mouse_wheel_timing.progress(m_mouse_scroll_start_time, duration, now);
+#if VTE_GTK == 3
+        if (m_scroll_pacing.defer(now))
+                return true;
+#endif
         auto const remaining = 1. - progress;
         auto const distance = target - m_mouse_scroll_start;
         auto const tangent = m_mouse_scroll_start_tangent;

@@ -213,6 +213,11 @@ their own scroll distance.
   to drain. The normal byte budget returns when movement stops, with a 50 ms
   grace period after output scrolls. The widget reuses image buffers during
   bursts and releases the spare when the animation finishes.
+- **Frame pacing.** On fast displays (roughly 120 Hz and above), four
+  consecutive draws using at least 80% of a refresh interval trigger
+  half-rate animation requests. At 180 Hz this targets 90 fps. Eight lighter
+  draws restore full speed. Fresh output and the final position can still
+  draw immediately.
 - **Full-screen redraws.** Programs such as tmux, Codex and Pi can rewrite
   rows in place. SilkVTE compares the text before and after a repaint to find
   the moving region and leave a stationary prompt or status bar in place.

@@ -83,4 +83,41 @@ struct WheelTiming {
         }
 };
 
+// On fast displays only, coalesce animation requests if painting repeatedly
+// consumes most of a refresh. New output and the final position always draw.
+struct ScrollPacing {
+        int64_t last_draw{};
+        int64_t interval{};
+        unsigned busy{}, light{};
+        bool half_rate{};
+
+        void painted(int64_t frame, int64_t refresh, int64_t cost) noexcept
+        {
+                if (frame == last_draw)
+                        return;
+                if (refresh <= 0 || refresh > 8500) {
+                        *this = {};
+                        return;
+                }
+                if (frame - last_draw > 100000 || std::abs(refresh - interval) > refresh / 8)
+                        *this = {};
+                interval = refresh;
+                last_draw = frame;
+                if (cost >= refresh * 4 / 5) {
+                        light = 0;
+                        if (!half_rate && ++busy >= 4)
+                                half_rate = true;
+                } else {
+                        busy = 0;
+                        if (half_rate && ++light >= 8)
+                                half_rate = false;
+                }
+        }
+
+        bool defer(int64_t frame) const noexcept
+        {
+                return half_rate && frame > last_draw && frame - last_draw < interval * 3 / 2;
+        }
+};
+
 } // namespace vte::terminal

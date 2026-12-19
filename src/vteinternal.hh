@@ -840,6 +840,7 @@ public:
         int64_t m_repaint_deadline{};
         unsigned int m_live_scroll_tick{};
         int64_t m_scroll_input_until{};
+        ScrollPacing m_scroll_pacing{};
         int m_live_scroll_last_offset{};
         vte::Freeable<cairo_surface_t> m_live_scroll_frame{};
         vte::Freeable<cairo_surface_t> m_spare_scroll_strip{};
@@ -1245,6 +1246,7 @@ public:
 #endif /* VTE_GTK == 4 */
 #if VTE_GTK == 3
         void widget_draw(cairo_t *cr) noexcept;
+        void draw_frame(cairo_t* cr) noexcept;
 #elif VTE_GTK == 4
         void widget_snapshot(GtkSnapshot* snapshot_object) noexcept;
 #endif /* VTE_GTK == 3 */

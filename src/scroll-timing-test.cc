@@ -76,6 +76,38 @@ retarget()
         g_assert_cmpfloat_with_epsilon(p * 155000, 7500, 0.1);
 }
 
+static void
+pacing()
+{
+        ScrollPacing pacing{};
+        int64_t now = 1000000;
+        auto draw = [&](int refresh, int cost) {
+                now += refresh;
+                pacing.painted(now, refresh, cost);
+                pacing.painted(now, refresh, cost);
+        };
+        for (int i = 0; i < 5; ++i)
+                draw(16667, 16000);
+        g_assert_false(pacing.half_rate);
+        for (int i = 0; i < 3; ++i)
+                draw(5556, 4900);
+        g_assert_false(pacing.defer(now + 5556));
+        draw(5556, 4900);
+        g_assert_true(pacing.defer(now + 5556));
+        g_assert_false(pacing.defer(now + 11112));
+        for (int i = 0; i < 8; ++i) {
+                now += 5556;
+                draw(5556, 1000);
+        }
+        g_assert_false(pacing.half_rate);
+        for (int i = 0; i < 4; ++i)
+                draw(5556, 4900);
+        g_assert_true(pacing.half_rate);
+        now += 200000;
+        draw(5556, 4900);
+        g_assert_false(pacing.half_rate);
+}
+
 int
 main(int argc, char** argv)
 {
@@ -83,5 +115,6 @@ main(int argc, char** argv)
         g_test_add_func("/scroll/input-budget", input_budget);
         g_test_add_func("/scroll/missed-frames", missed_frames);
         g_test_add_func("/scroll/retarget", retarget);
+        g_test_add_func("/scroll/pacing", pacing);
         return g_test_run();
 }
