@@ -257,6 +257,7 @@ libvte_common_sources = base16_sources + color_lightness_sources + cairo_glue_so
   'ringview.hh',
   'scheduler.cc',
   'scheduler.h',
+  'scroll-timing.hh',
   'sgr.hh',
   'spawn.cc',
   'spawn.hh',
@@ -1036,6 +1037,9 @@ if get_option('gtk3')
   )
 
   test_units += [test_vtetypes,]
+
+  test_units += [executable('test-scroll-timing', 'scroll-timing-test.cc',
+                           dependencies: glib_dep, install: false)]
 
   test_live_scroll = executable(
     'test-live-scroll-gtk3',

@@ -49,6 +49,7 @@ static_assert(CHAR_BIT == 8, "Weird");
 #include "reaper.hh"
 #include "ring.hh"
 #include "ringview.hh"
+#include "scroll-timing.hh"
 #include "buffer.h"
 #include "parser.hh"
 #include "parser-glue.hh"
@@ -428,9 +429,9 @@ public:
 #endif
         bool m_invalidated_all{false};       /* pending refresh of entire terminal */
         bool m_is_processing{false};
-        // FIXMEchpe should these two be g[s]size ?
-        size_t m_input_bytes;
-        long m_max_input_bytes{VTE_MAX_INPUT_READ};
+        size_t m_input_bytes{};
+        InputBudget m_input_budget{VTE_MAX_INPUT_READ, 64 * 1024};
+        bool scroll_input_active() const noexcept;
 
 	/* Output data queue. */
         VteByteArray *m_outgoing; /* pending input characters */
@@ -841,6 +842,7 @@ public:
         bool m_sync_complete{};
         int64_t m_repaint_deadline{};
         unsigned int m_live_scroll_tick{};
+        int64_t m_scroll_input_until{};
         int m_live_scroll_last_offset{};
         vte::Freeable<cairo_surface_t> m_live_scroll_frame{};
         bool m_live_scroll_frame_dirty{};
@@ -2016,8 +2018,6 @@ public:
 
 } // namespace terminal
 } // namespace vte
-
-extern GTimer *process_timer;
 
 vte::terminal::Terminal* _vte_terminal_get_impl(VteTerminal *terminal);
 

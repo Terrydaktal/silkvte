@@ -5182,7 +5182,7 @@ Terminal::pty_io_read(int const fd,
 
 		bytes = m_input_bytes;
                 if (G_LIKELY (amount < 0)) {
-                        max_bytes = m_max_input_bytes;
+                        max_bytes = m_input_budget.limit(scroll_input_active());
                 } else {
                         /* 'amount' explicitly specified. Try to read this much on top
                          * of what we might already have read and not yet processed,
@@ -13568,14 +13568,33 @@ Terminal::emit_pending_signals()
         }
 }
 
+bool
+Terminal::scroll_input_active() const noexcept
+{
+        if (!widget_mapped())
+                return false;
+#if VTE_GTK == 3
+        if (m_live_scroll_tick || m_live_scroll_pending.amount ||
+            (m_scroll_input_until && g_get_monotonic_time() < m_scroll_input_until) ||
+            (m_reported_wheel.direction && g_get_monotonic_time() <= m_reported_wheel.deadline))
+                return true;
+#endif
+        return mouse_scroll_animation_active();
+}
+
 void
 Terminal::time_process_incoming()
 {
-	g_timer_reset(process_timer);
-	process_incoming();
-	auto elapsed = g_timer_elapsed(process_timer, NULL) * 1000;
-	gssize target = VTE_MAX_PROCESS_TIME / elapsed * m_input_bytes;
-	m_max_input_bytes = (m_max_input_bytes + target) / 2;
+        auto const start = g_get_monotonic_time();
+        process_incoming();
+        auto const end = g_get_monotonic_time();
+        m_input_budget.observe(m_input_bytes, end - start, VTE_MAX_PROCESS_TIME * G_TIME_SPAN_MILLISECOND);
+#if VTE_GTK == 3
+        // A flood can move more than a screen per paint, invalidating the
+        // pending strip and leaving no animation tick between batches.
+        if (m_live_scroll_pending.amount || m_live_scroll_pending_invalid)
+                m_scroll_input_until = end + 50 * G_TIME_SPAN_MILLISECOND;
+#endif
 }
 
 bool

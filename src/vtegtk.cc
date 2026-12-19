@@ -217,7 +217,6 @@ _vte_terminal_get_impl(VteTerminal* terminal) /* throws */
 
 guint signals[LAST_SIGNAL];
 GParamSpec *pspecs[LAST_PROP];
-GTimer *process_timer;
 uint64_t g_test_flags = 0;
 
 static bool
@@ -2713,8 +2712,6 @@ vte_terminal_class_init(VteTerminalClass *klass)
 	gtk_binding_entry_skip(binding_set, GDK_KEY_KP_F1, GDK_CONTROL_MASK);
 	gtk_binding_entry_skip(binding_set, GDK_KEY_KP_F1, GDK_SHIFT_MASK);
 #endif /* VTE_GTK == 3 */
-
-        process_timer = g_timer_new();
 
 #if WITH_A11Y
 #if VTE_GTK == 3
