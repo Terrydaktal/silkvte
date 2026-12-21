@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: LGPL-3.0-or-later */
 #include <vte/vte.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <math.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <time.h>
+#include <unistd.h>
 
 void vte_terminal_set_xfce_smooth_scroll_output(VteTerminal*, gboolean, guint, guint, guint);
 void vte_terminal_set_xfce_smooth_scroll_wheel(VteTerminal*, gboolean, double, guint, guint);
@@ -584,6 +587,52 @@ viewer_row_damage(void)
         }
         presentation = 0;
         gtk_widget_destroy(window);
+}
+
+/* Wait for each cursor move before writing the next one. This forces
+ * separate PTY reads and processing passes even on a very fast machine. */
+static void
+scroll_pty_input(void)
+{
+        g_autoptr(GError) error = NULL;
+        g_autoptr(VtePty) pty = vte_pty_new_sync(VTE_PTY_DEFAULT, NULL, &error);
+        g_assert_no_error(error);
+        int fd = ioctl(vte_pty_get_fd(pty), TIOCGPTPEER, O_RDWR | O_NOCTTY);
+        g_assert_cmpint(fd, >=, 0);
+        VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
+        vte_terminal_set_xfce_smooth_scroll_wheel(term, TRUE, 10., 600, 200);
+        GtkWidget* window = history(term);
+        vte_terminal_set_pty(term, pty);
+        vte_terminal_set_scroll_on_output(term, FALSE);
+        GdkFrameClock* clock = gtk_widget_get_frame_clock(window);
+        scroll(term, GDK_SCROLL_UP, 0., FALSE);
+        pump(80000);
+        unsigned bursts = 0;
+        const int replies = 3;
+        for (int i = 0; i < 5; ++i) {
+                gint64 frame = gdk_frame_clock_get_frame_counter(clock);
+                gint64 end = g_get_monotonic_time() + 200000;
+                while (gdk_frame_clock_get_frame_counter(clock) == frame && g_get_monotonic_time() < end)
+                        pump(500);
+                frame = gdk_frame_clock_get_frame_counter(clock);
+                for (int j = 0; j < replies; ++j) {
+                        glong col = 0;
+                        int target = 5 + i * replies + j;
+                        g_autofree char* reply = g_strdup_printf("\033[%dG", target);
+                        g_assert_cmpint(write(fd, reply, strlen(reply)), ==, strlen(reply));
+                        do {
+                                g_main_context_iteration(NULL, FALSE);
+                                vte_terminal_get_cursor_position(term, &col, NULL);
+                        } while (col != target - 1 && g_get_monotonic_time() < end);
+                        g_assert_cmpint(col, ==, target - 1);
+                }
+                if (gdk_frame_clock_get_frame_counter(clock) == frame)
+                        ++bursts;
+        }
+        g_test_message("%u of 5 three-reply bursts processed between frames", bursts);
+        g_assert_cmpuint(bursts, >, 0);
+        gtk_widget_destroy(window);
+        close(fd);
 }
 
 /* Sample the same frame on both sides of a wheel repaint. A new target
@@ -1316,6 +1365,7 @@ main(int argc, char** argv)
         g_test_add_data_func("/motion/viewer-wheel/grouped-down", GINT_TO_POINTER(1), viewer_grouped_scroll);
         g_test_add_data_func("/motion/viewer-wheel/grouped-up", GINT_TO_POINTER(-1), viewer_grouped_scroll);
         g_test_add_func("/motion/viewer-wheel/row-damage", viewer_row_damage);
+        g_test_add_func("/motion/pty/between-frames", scroll_pty_input);
         g_test_add_data_func("/motion/viewer-wheel/from-output", GINT_TO_POINTER(1), viewer_transition);
         g_test_add_data_func("/motion/viewer-wheel/reverse-output", GINT_TO_POINTER(-1), viewer_transition);
         g_test_add_data_func("/motion/viewer-wheel/late-frame", NULL, viewer_transition);

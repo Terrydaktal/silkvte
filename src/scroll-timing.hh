@@ -12,12 +12,24 @@ namespace vte::terminal {
 // reads, and a large idle batch should never become the first scroll budget.
 struct InputBudget {
         static constexpr int64_t scroll_us = 1500;
+        static constexpr int64_t reserve_us = 500;
         unsigned normal;
         unsigned scrolling;
 
         unsigned limit(bool active) const noexcept
         {
                 return active ? std::min(normal, scrolling) : normal;
+        }
+
+        // An idle dispatch can run later than the read that scheduled it.
+        // Leave half a millisecond for dispatch jitter and finishing the
+        // update. Never split an already queued repaint to make it fit.
+        unsigned idle_limit(int64_t remaining_us) const noexcept
+        {
+                if (remaining_us <= reserve_us)
+                        return 0;
+                auto const available = std::min(scroll_us, remaining_us - reserve_us);
+                return std::min(normal, unsigned(uint64_t(scrolling) * available / scroll_us));
         }
 
         void observe(uint64_t bytes, int64_t elapsed, int64_t normal_us) noexcept

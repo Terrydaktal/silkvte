@@ -5369,6 +5369,10 @@ out:
 		m_pty_input_active = len != 0;
 		m_input_bytes = bytes;
 		again = bytes < max_bytes;
+#if VTE_GTK == 3
+                if (amount < 0 && !eos)
+                        schedule_scroll_input();
+#endif
 
 		_vte_debug_print (vte::debug::category::IO,
                                   "read {}/{} bytes, again={}, active={}",
@@ -12393,8 +12397,13 @@ Terminal::widget_draw(cairo_t* cr) noexcept
         auto const frame = gdk_frame_clock_get_frame_time(clock);
         gint64 refresh = 0;
         gdk_frame_clock_get_refresh_info(clock, frame, &refresh, nullptr);
-        if (active)
+        if (active) {
                 m_scroll_pacing.painted(frame, refresh, cost);
+                // Count from frame start so a slow paint consumes its share.
+                auto* timings = gdk_frame_clock_get_current_timings(clock);
+                m_next_scroll_frame = timings && refresh > 0
+                        ? gdk_frame_timings_get_frame_time(timings) + refresh : 0;
+        }
         if (!m_scroll_trace_id)
                 return;
 
@@ -12417,11 +12426,12 @@ Terminal::widget_draw(cairo_t* cr) noexcept
                    " refresh_us=%" G_GINT64_FORMAT " draw_start_us=%" G_GINT64_FORMAT
                    " draw_us=%" G_GINT64_FORMAT " process_us=%" G_GINT64_FORMAT
                    " bytes=%" G_GUINT64_FORMAT " budget=%u offset=%d half_rate=%d"
-                   " completed=%" G_GINT64_FORMAT " presented_us=%" G_GINT64_FORMAT "\n",
+                   " completed=%" G_GINT64_FORMAT " presented_us=%" G_GINT64_FORMAT " idle_batches=%u\n",
                    int(getpid()), m_scroll_trace_id, motion, id, frame, refresh, start, cost,
                    std::exchange(m_trace_process_us, 0),
                    std::exchange(m_trace_bytes, 0), m_input_budget.limit(scroll_input_active()),
-                   m_live_scroll_last_offset, m_scroll_pacing.half_rate, completed, presented);
+                   m_live_scroll_last_offset, m_scroll_pacing.half_rate, completed, presented,
+                   std::exchange(m_trace_idle_batches, 0));
 }
 
 void
@@ -13592,6 +13602,9 @@ Terminal::reset_update_rects()
 static void
 stop_processing(vte::terminal::Terminal* that)
 {
+#if VTE_GTK == 3
+        g_clear_handle_id(&that->m_scroll_input_idle, g_source_remove);
+#endif
 	that->reset_update_rects();
 
         if (that->m_scheduler != nullptr) {
@@ -13759,6 +13772,39 @@ Terminal::scroll_input_active() const noexcept
         return mouse_scroll_animation_active();
 }
 
+#if VTE_GTK == 3
+bool
+Terminal::can_process_scroll_input() const noexcept
+{
+        // Every batch shares the same absolute deadline. Recheck the queue
+        // and elapsed time at dispatch, after any further reads or GTK work.
+        return m_next_scroll_frame && m_input_bytes && !is_processing() && scroll_input_active() &&
+                m_input_bytes <= m_input_budget.idle_limit(m_next_scroll_frame - g_get_monotonic_time());
+}
+
+void
+Terminal::schedule_scroll_input() noexcept
+{
+        if (m_scroll_input_idle || !can_process_scroll_input())
+                return;
+
+        // Each new read can schedule another one-shot idle. Return to GTK
+        // between batches so ready paints take priority. The normal tick
+        // and unmapped-window fallback stay armed for any remaining input.
+        m_scroll_input_idle = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, +[](gpointer data) -> gboolean {
+                auto& terminal = *static_cast<Terminal*>(data);
+                terminal.m_scroll_input_idle = 0;
+                if (terminal.can_process_scroll_input()) {
+                        if (terminal.m_scroll_trace_id)
+                                ++terminal.m_trace_idle_batches;
+                        auto widget = vte::glib::make_ref(terminal.m_widget);
+                        process_timeout(widget.get(), &terminal);
+                }
+                return G_SOURCE_REMOVE;
+        }, this, nullptr);
+}
+#endif
+
 void
 Terminal::time_process_incoming()
 {
@@ -13810,6 +13856,12 @@ try
 {
         auto that = reinterpret_cast<vte::terminal::Terminal*>(data);
 
+#if VTE_GTK == 3
+        g_clear_handle_id(&that->m_scroll_input_idle, g_source_remove);
+        // A signal from idle processing can run a nested GTK main loop.
+        if (that->is_processing())
+                return;
+#endif
         that->m_is_processing = true;
         auto is_active = that->process();
         that->m_is_processing = false;

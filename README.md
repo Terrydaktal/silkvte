@@ -209,10 +209,14 @@ their own scroll distance.
   of five recent frame intervals to spread recovery from a late frame over
   subsequent draws.
 - **Scrolling under load.** While scrolling, SilkVTE sizes PTY reads to aim
-  for about 1.5 ms of processing per batch. A flood of output can take longer
-  to drain. The normal byte budget returns when movement stops, with a 50 ms
-  grace period after output scrolls. The widget reuses image buffers during
-  bursts and releases the spare when the animation finishes.
+  for about 1.5 ms of processing per batch. On GTK 3 it can process several
+  batches between paints. It yields to GTK after each batch and checks that
+  the next one fits before the same refresh deadline, leaving 0.5 ms to
+  spare. The regular frame callback handles any remaining data. A flood of
+  output can take longer to drain. The normal byte budget returns when
+  movement stops, with a 50 ms grace period after output scrolls. The
+  widget reuses image buffers during bursts and releases the spare when
+  the animation finishes.
 - **Frame pacing.** On fast displays (roughly 120 Hz and above), four
   consecutive draws using at least 80% of a refresh interval trigger
   half-rate animation requests. At 180 Hz this targets 90 fps. Eight lighter
@@ -257,8 +261,10 @@ VTE_SCROLL_TIMING=1 xfce4-terminal --disable-server 2>silkvte-timing.log
 ```
 
 Each `silkvte` line identifies the process, terminal, motion and GTK frame.
-`process_us` measures input processing since the last draw, `budget` is the
-current PTY read limit in bytes, and `draw_us` measures the widget paint.
+`process_us` measures input processing since the last draw, including work
+between frames. `idle_batches` counts batches processed between frames.
+`budget` is the current PTY read limit in bytes, and `draw_us` measures
+the widget paint.
 Compare `frame_us` with `draw_start_us` and `refresh_us` to look for delayed
 draws. `presented_us` belongs to the earlier frame named by `completed`.
 Zero means GTK supplied no presentation timestamp. Timing lines contain
@@ -281,9 +287,10 @@ On Linux the GTK3 motion tests compare the moving region of sanitized
 [Pi and Codex recordings](src/scroll-fixtures/) pixel by pixel. Synthetic
 full-pane viewer repaints cover fast wheel input, scrolling lag and changes
 in speed. Both 1× and 2× runs exercise the real widget. A test-only clock
-supplies 60, 120 and 180 Hz timestamps. Separate tests measure GTK response
-time, CPU time and frame intervals using the host clock on Xvfb. These
-measurements exclude the physical display and compositor.
+supplies 60, 120 and 180 Hz timestamps. Separate tests use a real PTY to
+check input scheduling and measure GTK response time, CPU time and frame
+intervals using the host clock on Xvfb. These measurements exclude the
+physical display and compositor.
 
 To see timing details or isolate a failure, run
 

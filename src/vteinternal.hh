@@ -841,8 +841,13 @@ public:
         int64_t m_repaint_deadline{};
         unsigned int m_live_scroll_tick{};
         int64_t m_scroll_input_until{};
+        int64_t m_next_scroll_frame{};
+        guint m_scroll_input_idle{};
+        bool can_process_scroll_input() const noexcept;
+        void schedule_scroll_input() noexcept;
         ScrollPacing m_scroll_pacing{};
         unsigned m_scroll_trace_id{};
+        unsigned m_trace_idle_batches{};
         int64_t m_trace_process_us{};
         uint64_t m_trace_bytes{};
         int m_live_scroll_last_offset{};

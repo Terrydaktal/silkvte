@@ -28,6 +28,21 @@ input_budget()
 }
 
 static void
+idle_budget()
+{
+        InputBudget budget{65536, 24000};
+        g_assert_cmpuint(budget.idle_limit(5556), ==, 24000);
+        g_assert_cmpuint(budget.idle_limit(1250), ==, 12000);
+        g_assert_cmpuint(budget.idle_limit(500), ==, 0);
+        g_assert_cmpuint(budget.idle_limit(-100), ==, 0);
+        // A late idle dispatch must leave the intact batch to the tick.
+        g_assert_cmpuint(budget.idle_limit(750), <, 8192);
+        g_assert_cmpuint(budget.limit(true), ==, 24000);
+        budget.normal = 4096;
+        g_assert_cmpuint(budget.idle_limit(5556), ==, 4096);
+}
+
+static void
 missed_frames()
 {
         WheelTiming timing{};
@@ -113,6 +128,7 @@ main(int argc, char** argv)
 {
         g_test_init(&argc, &argv, nullptr);
         g_test_add_func("/scroll/input-budget", input_budget);
+        g_test_add_func("/scroll/idle-budget", idle_budget);
         g_test_add_func("/scroll/missed-frames", missed_frames);
         g_test_add_func("/scroll/retarget", retarget);
         g_test_add_func("/scroll/pacing", pacing);
