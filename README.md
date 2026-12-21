@@ -230,7 +230,10 @@ their own scroll distance.
   the text. It checks each row's characters, colours and other attributes
   before reusing it. Changes to a highlight or cursor also repaint adjacent
   rows so glyphs can extend across row boundaries. A selection or a change
-  to the font or colour palette triggers a full repaint.
+  to the font or colour palette triggers a full repaint. Between wheel
+  updates, SilkVTE checks the right margin in idle time. GTK can skip
+  repainting columns whose pixels stay identical across the moving region
+  and the outgoing strip.
 
 The fork also keeps PTY output flowing during a selection drag. An unchanged
 selection stays highlighted. The Xfce integration can hand a drag to tmux

@@ -789,6 +789,7 @@ public:
                 int insert_bottom{};  // final top of the displaced prompt, in widget coordinates
                 int insert_mask{};    // replaced preview above the old prompt, in device pixels
                 int footer_height{};  // prompt moves down before the first upward scroll
+                int damage_width{};   // cached across ticks of the same wheel repaint
 
                 int remaining_mask(int offset) const noexcept
                 {
@@ -845,6 +846,10 @@ public:
         guint m_scroll_input_idle{};
         bool can_process_scroll_input() const noexcept;
         void schedule_scroll_input() noexcept;
+        vte::glib::Timer m_wheel_damage_idle{[this]() {
+                measure_wheel_damage();
+                return false;
+        }, "wheel-damage"};
         ScrollPacing m_scroll_pacing{};
         unsigned m_scroll_trace_id{};
         unsigned m_trace_idle_batches{};
@@ -1311,6 +1316,7 @@ public:
         bool resolve_reported_wheel() noexcept;
         bool resolve_output_scroll() noexcept;
         void request_live_scroll_tick() noexcept;
+        void measure_wheel_damage() noexcept;
         bool prepare_live_scroll_frame() noexcept;
         void clip_live_scroll_damage(cairo_t* cr, int shift) noexcept;
         void render_live_scroll_frame(int shift = 0) noexcept;

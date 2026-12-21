@@ -11497,6 +11497,7 @@ Terminal::queue_live_scroll(int top, int bottom, int left, int right, int amount
 void
 Terminal::reset_live_scroll() noexcept
 {
+        m_wheel_damage_idle.abort();
         if (m_live_scroll_tick) {
                 gtk_widget_remove_tick_callback(m_widget, m_live_scroll_tick);
                 m_live_scroll_tick = 0;
@@ -12119,6 +12120,7 @@ Terminal::render_live_scroll_frame(int shift) noexcept
 {
         if (!std::exchange(m_live_scroll_frame_dirty, false))
                 return;
+        m_live_scroll_animation.damage_width = 0;
         auto render = [this, shift](cairo_surface_t* surface) {
                 auto frame_cr = vte::take_freeable(cairo_create(surface));
                 clip_live_scroll_damage(frame_cr.get(), shift);
@@ -12343,6 +12345,60 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
         return true;
 }
 
+// A wide terminal often has a large blank margin. GTK paints the parent
+// behind our windowless widget for every damaged pixel. During translation
+// we can omit columns identical on every scanline of both source images.
+// Compare rendered pixels so backgrounds, overhangs and the cursor count.
+void
+Terminal::measure_wheel_damage() noexcept
+{
+        auto& animation = m_live_scroll_animation;
+        auto const& rect = animation.rect;
+        auto const deadline = m_next_scroll_frame - InputBudget::reserve_us;
+        if (!animation.wheel_duration || m_live_scroll_frame_dirty || m_wheel_drag ||
+            animation.insert_bottom || animation.footer_height || animation.reveal_rows ||
+            !animation.outgoing || !m_live_scroll_frame || g_get_monotonic_time() >= deadline)
+                return;
+
+        auto const& g = m_live_scroll_geometry;
+        if (rect.x < 0 || rect.y < 0 || rect.x + rect.width > g.width ||
+            rect.y + rect.height > g.height || rect.height <= 0)
+                return;
+
+        auto* frame = m_live_scroll_frame.get();
+        auto* strip = animation.outgoing.get();
+        // The strip may have spare capacity. Include the partial logical
+        // pixel at the join when scrolling down on a scaled monitor.
+        auto const height = (std::abs(animation.strip_offset) + g.scale - 1) / g.scale;
+        if (rect.width * g.scale > cairo_image_surface_get_width(strip) ||
+            height * g.scale > cairo_image_surface_get_height(strip))
+                return;
+
+        cairo_surface_flush(frame);
+        cairo_surface_flush(strip);
+        auto const bytes = 4 * g.scale; // ARGB32, per logical pixel
+        auto const stride = cairo_image_surface_get_stride(frame);
+        auto const* first = cairo_image_surface_get_data(frame) +
+                rect.y * g.scale * stride + rect.x * bytes;
+        auto const block = std::max(1, rect.width / 8);
+        int width = rect.width;
+        auto const unchanged = [&](unsigned char const* line, int pitch, int rows) {
+                auto const x = (width - block) * bytes;
+                for (int i = 0; i < rows; ++i)
+                        if ((i % 128 == 0 && g_get_monotonic_time() >= deadline) ||
+                            memcmp(first + x, line + i * pitch + x, block * bytes))
+                                return false;
+                return true;
+        };
+        auto const* outgoing = cairo_image_surface_get_data(strip);
+        auto const pitch = cairo_image_surface_get_stride(strip);
+        while (width >= 2 * block &&
+               unchanged(first, stride, rect.height * g.scale) &&
+               unchanged(outgoing, pitch, height * g.scale))
+                width -= block;
+        animation.damage_width = width;
+}
+
 void
 Terminal::request_live_scroll_tick() noexcept
 {
@@ -12362,6 +12418,9 @@ Terminal::request_live_scroll_tick() noexcept
                                 if (next_offset != terminal.m_live_scroll_last_offset) {
                                         auto const& animation = terminal.m_live_scroll_animation;
                                         auto rect = animation.paint_rect(terminal.m_live_scroll_geometry.cell_height);
+                                        if (animation.damage_width && !terminal.m_live_scroll_frame_dirty &&
+                                            !terminal.m_wheel_drag)
+                                                rect.width = animation.damage_width;
                                         if (animation.remaining_fill(terminal.m_live_scroll_last_offset))
                                                 rect.height += animation.footer_height;
                                         /* VTE shares its parent's GdkWindow.
@@ -12403,6 +12462,11 @@ Terminal::widget_draw(cairo_t* cr) noexcept
                 auto* timings = gdk_frame_clock_get_current_timings(clock);
                 m_next_scroll_frame = timings && refresh > 0
                         ? gdk_frame_timings_get_frame_time(timings) + refresh : 0;
+                // Comparing two large images on the tick itself can cost
+                // more than a narrow redraw saves. Yield to PTY input too.
+                if (m_live_scroll_animation.wheel_duration && !m_live_scroll_animation.damage_width &&
+                    !m_wheel_damage_idle && !m_wheel_drag && m_next_scroll_frame)
+                        m_wheel_damage_idle.schedule_idle(vte::glib::Timer::Priority::eLOW);
         }
         if (!m_scroll_trace_id)
                 return;

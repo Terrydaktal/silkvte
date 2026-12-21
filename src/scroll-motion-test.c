@@ -635,6 +635,45 @@ scroll_pty_input(void)
         close(fd);
 }
 
+static gboolean
+record_damage(GtkWidget* widget, cairo_t* cr, int* width)
+{
+        GdkRectangle clip;
+        if (gdk_cairo_get_clip_rectangle(cr, &clip))
+                *width = MIN(*width, clip.width);
+        return FALSE;
+}
+
+static void
+viewer_margin(gconstpointer data)
+{
+        VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
+        vte_terminal_set_xfce_smooth_scroll_output(term, TRUE, 50, 70, 20);
+        vte_terminal_set_xfce_smooth_scroll_wheel(term, TRUE, 9., 300, 200);
+        GtkWidget* window = show(term);
+        vte_terminal_feed(term, "\033[?1049h\033[?25l\033[?1002h\033[?1006h", -1);
+        g_autofree char* first = viewer_frame(10, FALSE);
+        g_autofree char* next = viewer_frame(19, FALSE);
+        vte_terminal_feed(term, first, -1);
+        // Only the outgoing strip has this coloured space in column 89.
+        if (data)
+                vte_terminal_feed(term, "\033[2;89H\033[44m \033[0m", -1);
+        pump(60000);
+        scroll(term, GDK_SCROLL_DOWN, 0., FALSE);
+        int width = G_MAXINT;
+        g_signal_connect(term, "draw", G_CALLBACK(record_damage), &width);
+        vte_terminal_feed(term, next, -1);
+        pump(160000);
+        int cell = vte_terminal_get_char_width(term);
+        g_test_message("Narrowest damage %d px, cell %d px", width, cell);
+        g_assert_cmpint(width, <, G_MAXINT);
+        if (data)
+                g_assert_cmpint(width, >=, 89 * cell);
+        else
+                g_assert_cmpint(width, <, 70 * cell);
+        gtk_widget_destroy(window);
+}
+
 /* Sample the same frame on both sides of a wheel repaint. A new target
  * must not change the pixels already on screen, even mid-output. */
 static void
@@ -1366,6 +1405,8 @@ main(int argc, char** argv)
         g_test_add_data_func("/motion/viewer-wheel/grouped-up", GINT_TO_POINTER(-1), viewer_grouped_scroll);
         g_test_add_func("/motion/viewer-wheel/row-damage", viewer_row_damage);
         g_test_add_func("/motion/pty/between-frames", scroll_pty_input);
+        g_test_add_data_func("/motion/margin/blank", NULL, viewer_margin);
+        g_test_add_data_func("/motion/margin/outgoing", "colour", viewer_margin);
         g_test_add_data_func("/motion/viewer-wheel/from-output", GINT_TO_POINTER(1), viewer_transition);
         g_test_add_data_func("/motion/viewer-wheel/reverse-output", GINT_TO_POINTER(-1), viewer_transition);
         g_test_add_data_func("/motion/viewer-wheel/late-frame", NULL, viewer_transition);
