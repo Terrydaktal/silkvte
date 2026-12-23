@@ -10983,6 +10983,7 @@ Terminal::note_reported_wheel(int direction, unsigned reports) noexcept
                 render_live_scroll_frame();
         }
         auto& wheel = m_reported_wheel;
+        wheel.continuation_direction = 0;
         auto const now = g_get_monotonic_time();
         if (!wheel.direction || now > wheel.deadline) {
                 wheel.before = wheel_frame(*this);
@@ -11088,12 +11089,42 @@ Terminal::resolve_reported_wheel() noexcept
          * frames. Keep a short window for a split reply without assuming
          * how many rows an application scrolls per report. */
         wheel.reversed = false;
-        if (move.amount * wheel.direction < 0 || --wheel.reports) {
-                wheel.before = after;
-                wheel.deadline = std::min(wheel.deadline, now + 40 * G_TIME_SPAN_MILLISECOND);
-        } else {
+        wheel.before = after;
+        wheel.deadline = std::min(wheel.deadline, now + 40 * G_TIME_SPAN_MILLISECOND);
+        if (move.amount * wheel.direction >= 0 && --wheel.reports == 0) {
+                if (pending.wheel && pending.amount)
+                        wheel.continuation_direction = wheel.direction;
                 wheel.direction = 0;
         }
+        return true;
+}
+
+/* tmux can move one row and repaint the remaining rows on the next
+ * frame for a single report. Give that repaint one chance to extend
+ * the same moving region. Keep ordinary output detection available
+ * until the overlap confirms the continuation. */
+bool
+Terminal::continue_reported_wheel() noexcept
+{
+        auto& wheel = m_reported_wheel;
+        if (!wheel.continuation_direction)
+                return false;
+        auto const direction = std::exchange(wheel.continuation_direction, 0);
+        if (!m_live_scroll_animation.wheel_duration ||
+            g_get_monotonic_time() > wheel.deadline ||
+            m_row_count > repaint_max_rows || m_column_count > repaint_max_columns)
+                return false;
+
+        auto const move = wheel_repaint_scroll(wheel.before, wheel_frame(*this), m_row_count, direction);
+        auto const& rect = m_live_scroll_animation.rect;
+        if (!move.amount || rect.y != m_border.top + move.top * m_cell_height ||
+            rect.height != (move.bottom - move.top + 1) * m_cell_height)
+                return false;
+
+        m_live_scroll_pending = {};
+        m_live_scroll_pending_invalid = false;
+        queue_live_scroll(move.top, move.bottom, 0, m_column_count - 1, move.amount);
+        m_live_scroll_pending.wheel = true;
         return true;
 }
 
@@ -11506,6 +11537,7 @@ Terminal::reset_live_scroll() noexcept
         m_wheel_drag = {};
         set_repaint_deadline(0);
         m_reported_wheel.direction = 0;
+        m_reported_wheel.continuation_direction = 0;
         m_output_before.reset();
         m_live_scroll_frame.reset();
         invalidate_live_scroll_rows();
@@ -12157,7 +12189,7 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
                 bool ready = true;
                 if (m_reported_wheel.direction)
                         ready = resolve_reported_wheel();
-                else if (m_output_before && m_live_scroll_enabled)
+                else if (!continue_reported_wheel() && m_output_before && m_live_scroll_enabled)
                         ready = resolve_output_scroll();
                 if (!ready) {
                         present_live_scroll_frame(cr, offset, m_clear_background ? CAIRO_OPERATOR_SOURCE : CAIRO_OPERATOR_OVER);

@@ -822,6 +822,7 @@ public:
                 int direction{};
                 unsigned reports{};
                 int64_t deadline{};
+                int continuation_direction{};
                 bool reversed{};
         };
         ReportedWheel m_reported_wheel{};
@@ -1314,6 +1315,7 @@ public:
         void set_repaint_deadline(int64_t deadline) noexcept;
         bool defer_live_repaint(unsigned milliseconds, bool preview_removed = false) noexcept;
         bool resolve_reported_wheel() noexcept;
+        bool continue_reported_wheel() noexcept;
         bool resolve_output_scroll() noexcept;
         void request_live_scroll_tick() noexcept;
         void measure_wheel_damage() noexcept;

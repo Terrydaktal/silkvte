@@ -729,6 +729,56 @@ viewer_transition(gconstpointer data)
         gtk_widget_destroy(window);
 }
 
+/* A single tmux wheel reply can reach the screen as one row followed
+ * by eight more while the previous notch is still moving. */
+static void
+viewer_split_wheel(gconstpointer data)
+{
+        int direction = GPOINTER_TO_INT(data);
+        VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
+        GtkWidget* widget = GTK_WIDGET(term);
+        vte_terminal_set_xfce_smooth_scroll_output(term, TRUE, 50, 70, 20);
+        vte_terminal_set_xfce_smooth_scroll_wheel(term, TRUE, 9., 155, 200);
+        GtkWidget* window = show(term);
+        int scale = gtk_widget_get_scale_factor(widget);
+        int h = scale * vte_terminal_get_char_height(term);
+        GtkBorder pad;
+        gtk_style_context_get_padding(gtk_widget_get_style_context(widget), GTK_STATE_FLAG_NORMAL, &pad);
+        int x = scale * (pad.left + 60 * vte_terminal_get_char_width(term));
+        vte_terminal_feed(term, "\033[?1049h\033[?25l\033[?1002h\033[?1006h", -1);
+        presentation = g_get_monotonic_time();
+        int first = 40;
+        const int rows[] = {0, 9, 1, 8};
+        for (int i = 0; i < (int)G_N_ELEMENTS(rows); ++i) {
+                presentation += i == 2 ? 40000 : G_USEC_PER_SEC / 180;
+                int before = i ? viewer_position(widget, h, x, pad.top * scale) : first * h;
+                if (i == 2) {
+                        g_assert_cmpint(direction * (before - 40 * h), >, 0);
+                        g_assert_cmpint(direction * (first * h - before), >, 0);
+                }
+                if (i == 1 || i == 2)
+                        scroll(term, direction > 0 ? GDK_SCROLL_DOWN : GDK_SCROLL_UP, 0., FALSE);
+                first += direction * rows[i];
+                g_autofree char* frame = viewer_frame(first, TRUE);
+                vte_terminal_feed(term, frame, -1);
+                /* Wait just until the input has been parsed, then force a paint. */
+                g_autofree char* cursor = g_strdup_printf("\033[%dG", i + 5);
+                vte_terminal_feed(term, cursor, -1);
+                glong col = 0;
+                gint64 end = g_get_monotonic_time() + 200000;
+                do {
+                        g_main_context_iteration(NULL, FALSE);
+                        vte_terminal_get_cursor_position(term, &col, NULL);
+                } while (col != i + 4 && g_get_monotonic_time() < end);
+                g_assert_cmpint(col, ==, i + 4);
+                g_assert_cmpint(viewer_position(widget, h, x, pad.top * scale), ==, before);
+        }
+        presentation += 500000;
+        g_assert_cmpint(viewer_position(widget, h, x, pad.top * scale), ==, first * h);
+        presentation = 0;
+        gtk_widget_destroy(window);
+}
+
 /* A full tmux repaint has no insert/delete command to fall back on. In
  * copy mode the cursor can replace the last character of a line with '$'.
  * Scroll onto that line and back, checking the whole stripe at each step. */
@@ -1410,6 +1460,8 @@ main(int argc, char** argv)
         g_test_add_data_func("/motion/viewer-wheel/from-output", GINT_TO_POINTER(1), viewer_transition);
         g_test_add_data_func("/motion/viewer-wheel/reverse-output", GINT_TO_POINTER(-1), viewer_transition);
         g_test_add_data_func("/motion/viewer-wheel/late-frame", NULL, viewer_transition);
+        g_test_add_data_func("/motion/viewer-wheel/split-down", GINT_TO_POINTER(1), viewer_split_wheel);
+        g_test_add_data_func("/motion/viewer-wheel/split-up", GINT_TO_POINTER(-1), viewer_split_wheel);
         g_test_add_data_func("/motion/viewer-wheel/tmux-marker", "x$", viewer_marker);
         g_test_add_data_func("/motion/viewer-wheel/edited-last-cell", "xz", viewer_marker);
         g_test_add_data_func("/motion/viewer-wheel/edited-prefix", "z$", viewer_marker);
