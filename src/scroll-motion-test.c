@@ -729,15 +729,24 @@ viewer_transition(gconstpointer data)
         gtk_widget_destroy(window);
 }
 
-/* A single tmux wheel reply can reach the screen as one row followed
- * by eight more while the previous notch is still moving. */
+/* Force a paint between parts of one nine-row reply while the previous
+ * notch is still moving. The first two frames establish the baseline. */
+typedef enum { SPLIT_PAIR, SPLIT_STATUS, SPLIT_THREE, SPLIT_PREFIX, SPLIT_TIMEOUT } SplitKind;
+typedef struct {
+        const char* name;
+        int direction;
+        SplitKind kind;
+} SplitWheel;
+
 static void
 viewer_split_wheel(gconstpointer data)
 {
-        int direction = GPOINTER_TO_INT(data);
+        const SplitWheel* spec = data;
+        int direction = spec->direction;
+        gboolean timeout = spec->kind == SPLIT_TIMEOUT;
         VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
         GtkWidget* widget = GTK_WIDGET(term);
-        vte_terminal_set_xfce_smooth_scroll_output(term, TRUE, 50, 70, 20);
+        vte_terminal_set_xfce_smooth_scroll_output(term, !timeout, 50, 70, 20);
         vte_terminal_set_xfce_smooth_scroll_wheel(term, TRUE, 9., 155, 200);
         GtkWidget* window = show(term);
         int scale = gtk_widget_get_scale_factor(widget);
@@ -748,8 +757,15 @@ viewer_split_wheel(gconstpointer data)
         vte_terminal_feed(term, "\033[?1049h\033[?25l\033[?1002h\033[?1006h", -1);
         presentation = g_get_monotonic_time();
         int first = 40;
-        const int rows[] = {0, 9, 1, 8};
-        for (int i = 0; i < (int)G_N_ELEMENTS(rows); ++i) {
+        const int parts[][5] = {
+                [SPLIT_PAIR] = {0, 9, 1, 8},
+                [SPLIT_STATUS] = {0, 9, 1, 0, 8},
+                [SPLIT_THREE] = {0, 9, 1, 2, 6},
+                [SPLIT_PREFIX] = {0, 9, 1, 8, 0},
+                [SPLIT_TIMEOUT] = {0, 9, 1, 8},
+        };
+        int frames = (spec->kind == SPLIT_PAIR || timeout) ? 4 : 5;
+        for (int i = 0; i < frames; ++i) {
                 presentation += i == 2 ? 40000 : G_USEC_PER_SEC / 180;
                 int before = i ? viewer_position(widget, h, x, pad.top * scale) : first * h;
                 if (i == 2) {
@@ -758,9 +774,21 @@ viewer_split_wheel(gconstpointer data)
                 }
                 if (i == 1 || i == 2)
                         scroll(term, direction > 0 ? GDK_SCROLL_DOWN : GDK_SCROLL_UP, 0., FALSE);
-                first += direction * rows[i];
+                first += direction * parts[spec->kind][i];
                 g_autofree char* frame = viewer_frame(first, TRUE);
-                vte_terminal_feed(term, frame, -1);
+                if (spec->kind == SPLIT_STATUS && i == 3) {
+                        vte_terminal_feed(term, "\033[43;1H\033[2KUpdating\033[60G\033[48;2;0;255;0m    \033[0m", -1);
+                } else if ((spec->kind == SPLIT_PREFIX || timeout) && i >= 3) {
+                        /* A hidden cursor inside the pane marks an unfinished
+                         * unsynchronized write. Finish it on the next draw. */
+                        char* start = strstr(frame, "\033[H");
+                        char* middle = strstr(frame, "\033[22;1H");
+                        char* end = strstr(frame, "\033[?2026l");
+                        vte_terminal_feed(term, i == 3 ? start : middle,
+                                          i == 3 ? middle - start : end - middle);
+                } else {
+                        vte_terminal_feed(term, frame, -1);
+                }
                 /* Wait just until the input has been parsed, then force a paint. */
                 g_autofree char* cursor = g_strdup_printf("\033[%dG", i + 5);
                 vte_terminal_feed(term, cursor, -1);
@@ -772,9 +800,30 @@ viewer_split_wheel(gconstpointer data)
                 } while (col != i + 4 && g_get_monotonic_time() < end);
                 g_assert_cmpint(col, ==, i + 4);
                 g_assert_cmpint(viewer_position(widget, h, x, pad.top * scale), ==, before);
+                if (spec->kind == SPLIT_STATUS && i == 3) {
+                        /* The stationary status line must update immediately. */
+                        cairo_surface_t* image = snapshot(widget);
+                        int y = pad.top * scale + 42 * h + h / 2;
+                        g_assert_cmphex(((const guint32*)scanline(image, y))[x] & 0xffffff, ==, 0x00ff00);
+                        cairo_surface_destroy(image);
+                }
         }
+        if (timeout)
+                pump(55000);
         presentation += 500000;
-        g_assert_cmpint(viewer_position(widget, h, x, pad.top * scale), ==, first * h);
+        if (timeout) {
+                /* No suffix arrived. Release the old raster and show exactly
+                 * the rows the application actually wrote. */
+                cairo_surface_t* image = snapshot(widget);
+                for (int row = 0; row < 42; ++row) {
+                        int y = pad.top * scale + row * h + h / 2;
+                        int n = first + row - (row < 21 ? 0 : 8 * direction);
+                        g_assert_cmpint((((const guint32*)scanline(image, y))[x] >> 8) & 255, ==, n);
+                }
+                cairo_surface_destroy(image);
+        } else {
+                g_assert_cmpint(viewer_position(widget, h, x, pad.top * scale), ==, first * h);
+        }
         presentation = 0;
         gtk_widget_destroy(window);
 }
@@ -1460,8 +1509,17 @@ main(int argc, char** argv)
         g_test_add_data_func("/motion/viewer-wheel/from-output", GINT_TO_POINTER(1), viewer_transition);
         g_test_add_data_func("/motion/viewer-wheel/reverse-output", GINT_TO_POINTER(-1), viewer_transition);
         g_test_add_data_func("/motion/viewer-wheel/late-frame", NULL, viewer_transition);
-        g_test_add_data_func("/motion/viewer-wheel/split-down", GINT_TO_POINTER(1), viewer_split_wheel);
-        g_test_add_data_func("/motion/viewer-wheel/split-up", GINT_TO_POINTER(-1), viewer_split_wheel);
+        static const SplitWheel splits[] = {
+                {"split-down", 1, SPLIT_PAIR}, {"split-up", -1, SPLIT_PAIR},
+                {"status-down", 1, SPLIT_STATUS}, {"status-up", -1, SPLIT_STATUS},
+                {"three-down", 1, SPLIT_THREE}, {"three-up", -1, SPLIT_THREE},
+                {"prefix-down", 1, SPLIT_PREFIX}, {"prefix-up", -1, SPLIT_PREFIX},
+                {"timeout-down", 1, SPLIT_TIMEOUT}, {"timeout-up", -1, SPLIT_TIMEOUT},
+        };
+        for (guint i = 0; i < G_N_ELEMENTS(splits); ++i) {
+                g_autofree char* name = g_strdup_printf("/motion/viewer-wheel/%s", splits[i].name);
+                g_test_add_data_func(name, &splits[i], viewer_split_wheel);
+        }
         g_test_add_data_func("/motion/viewer-wheel/tmux-marker", "x$", viewer_marker);
         g_test_add_data_func("/motion/viewer-wheel/edited-last-cell", "xz", viewer_marker);
         g_test_add_data_func("/motion/viewer-wheel/edited-prefix", "z$", viewer_marker);

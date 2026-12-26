@@ -4122,16 +4122,16 @@ has_moving_text(RepaintRows const& before, RepaintRows const& after,
  * Only exclude rows that actually stayed put outside the overlap. */
 RepaintScroll
 wheel_repaint_scroll(Terminal::WheelFrame const& before, Terminal::WheelFrame const& after,
-                     int rows, int direction) noexcept
+                     int first_row, int end_row, int direction) noexcept
 {
         auto const& old_frame = direction > 0 ? before : after;
         auto const& new_frame = direction > 0 ? after : before;
         auto const& old_rows = old_frame.rows;
         auto const& new_rows = new_frame.rows;
-        int first = 0;
-        while (first < rows && old_rows[first] == new_rows[first])
+        int first = first_row;
+        while (first < end_row && old_rows[first] == new_rows[first])
                 ++first;
-        int last = rows - 1;
+        int last = end_row - 1;
         while (last > first && old_rows[last] == new_rows[last])
                 --last;
 
@@ -4139,9 +4139,9 @@ wheel_repaint_scroll(Terminal::WheelFrame const& before, Terminal::WheelFrame co
         for (int shift = 1; shift < last - first; ++shift) {
                 auto top = first;
                 auto bottom = last;
-                while (top > 0 && old_rows[top - 1 + shift] == new_rows[top - 1])
+                while (top > first_row && old_rows[top - 1 + shift] == new_rows[top - 1])
                         --top;
-                while (bottom + 1 < rows && old_rows[bottom + 1] == new_rows[bottom + 1 - shift])
+                while (bottom + 1 < end_row && old_rows[bottom + 1] == new_rows[bottom + 1 - shift])
                         ++bottom;
 
                 /* tmux may render a wrapped line differently when it
@@ -10983,7 +10983,7 @@ Terminal::note_reported_wheel(int direction, unsigned reports) noexcept
                 render_live_scroll_frame();
         }
         auto& wheel = m_reported_wheel;
-        wheel.continuation_direction = 0;
+        wheel.continuation_amount = 0;
         auto const now = g_get_monotonic_time();
         if (!wheel.direction || now > wheel.deadline) {
                 wheel.before = wheel_frame(*this);
@@ -11065,9 +11065,9 @@ Terminal::resolve_reported_wheel() noexcept
                 wheel.deadline = std::min(wheel.deadline, now + 40 * G_TIME_SPAN_MILLISECOND);
                 return true;
         }
-        auto move = wheel_repaint_scroll(wheel.before, after, m_row_count, wheel.direction);
+        auto move = wheel_repaint_scroll(wheel.before, after, 0, m_row_count, wheel.direction);
         if (!move.amount && wheel.reversed)
-                move = wheel_repaint_scroll(wheel.before, after, m_row_count, -wheel.direction);
+                move = wheel_repaint_scroll(wheel.before, after, 0, m_row_count, -wheel.direction);
         if (move.bottom + 1 < m_row_count && wheel.before.rows != after.rows &&
             wait_for_repaint(move.bottom, move.amount))
                 return false;
@@ -11093,39 +11093,66 @@ Terminal::resolve_reported_wheel() noexcept
         wheel.deadline = std::min(wheel.deadline, now + 40 * G_TIME_SPAN_MILLISECOND);
         if (move.amount * wheel.direction >= 0 && --wheel.reports == 0) {
                 if (pending.wheel && pending.amount)
-                        wheel.continuation_direction = wheel.direction;
+                        wheel.continuation_amount = pending.amount;
                 wheel.direction = 0;
         }
         return true;
 }
 
-/* tmux can move one row and repaint the remaining rows on the next
- * frame for a single report. Give that repaint one chance to extend
- * the same moving region. Keep ordinary output detection available
- * until the overlap confirms the continuation. */
+/* One tmux wheel reply can span several paints. Match each part against
+ * the last complete grid, without extending the original deadline. */
 bool
-Terminal::continue_reported_wheel() noexcept
+Terminal::resolve_live_repaint() noexcept
 {
         auto& wheel = m_reported_wheel;
-        if (!wheel.continuation_direction)
-                return false;
-        auto const direction = std::exchange(wheel.continuation_direction, 0);
-        if (!m_live_scroll_animation.wheel_duration ||
-            g_get_monotonic_time() > wheel.deadline ||
-            m_row_count > repaint_max_rows || m_column_count > repaint_max_columns)
-                return false;
+        if (wheel.direction)
+                return resolve_reported_wheel();
 
-        auto const move = wheel_repaint_scroll(wheel.before, wheel_frame(*this), m_row_count, direction);
+        auto const amount = wheel.continuation_amount;
         auto const& rect = m_live_scroll_animation.rect;
-        if (!move.amount || rect.y != m_border.top + move.top * m_cell_height ||
-            rect.height != (move.bottom - move.top + 1) * m_cell_height)
-                return false;
+        if (amount && m_live_scroll_animation.wheel_duration &&
+            g_get_monotonic_time() <= wheel.deadline &&
+            m_row_count <= repaint_max_rows && m_column_count <= repaint_max_columns &&
+            rect.x == m_border.left && rect.width == m_column_count * m_cell_width &&
+            rect.y >= m_border.top && rect.y + rect.height <= m_border.top + m_row_count * m_cell_height &&
+            rect.height > std::abs(amount) * m_cell_height) {
+                auto const after = wheel_frame(*this);
+                auto const top = int((rect.y - m_border.top) / m_cell_height);
+                auto const end = top + int(rect.height / m_cell_height);
+                auto& pending = m_live_scroll_pending;
 
-        m_live_scroll_pending = {};
-        m_live_scroll_pending_invalid = false;
-        queue_live_scroll(move.top, move.bottom, 0, m_column_count - 1, move.amount);
-        m_live_scroll_pending.wheel = true;
-        return true;
+                /* Cursor and status updates, or filling rows just exposed
+                 * by an insert/delete, can precede the next displacement. */
+                auto const kept_top = top + std::max(0, -amount);
+                auto const kept_end = end - std::max(0, amount);
+                if (!pending.amount && !m_live_scroll_pending_invalid &&
+                    std::equal(wheel.before.rows.begin() + kept_top, wheel.before.rows.begin() + kept_end,
+                               after.rows.begin() + kept_top)) {
+                        wheel.before = after;
+                        return true;
+                }
+
+                /* A fixed header or footer can change during a scroll.
+                 * Verify the overlap within the original moving region. */
+                auto const move = wheel_repaint_scroll(wheel.before, after, top, end, amount > 0 ? 1 : -1);
+                if (move.amount && move.top == top && move.bottom + 1 == end) {
+                        pending = {};
+                        m_live_scroll_pending_invalid = false;
+                        queue_live_scroll(top, end - 1, 0, m_column_count - 1, move.amount);
+                        pending.wheel = true;
+                        wheel.before = after;
+                        wheel.continuation_amount = move.amount;
+                        return true;
+                }
+                if (move.amount && move.top == top && move.bottom + 1 < end &&
+                    wait_for_repaint(move.bottom, move.amount)) {
+                        set_repaint_deadline(std::min(m_repaint_deadline, wheel.deadline));
+                        return false;
+                }
+        }
+
+        wheel.continuation_amount = 0;
+        return !m_output_before || !m_live_scroll_enabled || resolve_output_scroll();
 }
 
 bool
@@ -11537,7 +11564,7 @@ Terminal::reset_live_scroll() noexcept
         m_wheel_drag = {};
         set_repaint_deadline(0);
         m_reported_wheel.direction = 0;
-        m_reported_wheel.continuation_direction = 0;
+        m_reported_wheel.continuation_amount = 0;
         m_output_before.reset();
         m_live_scroll_frame.reset();
         invalidate_live_scroll_rows();
@@ -12185,18 +12212,11 @@ Terminal::draw_live_scroll(cairo_t* cr) noexcept
         auto* frame_clock = gtk_widget_get_frame_clock(m_widget);
         auto const now = frame_clock ? gdk_frame_clock_get_frame_time(frame_clock) : g_get_monotonic_time();
         auto offset = live_scroll_offset(now);
-        if (m_live_scroll_frame_dirty) {
-                bool ready = true;
-                if (m_reported_wheel.direction)
-                        ready = resolve_reported_wheel();
-                else if (!continue_reported_wheel() && m_output_before && m_live_scroll_enabled)
-                        ready = resolve_output_scroll();
-                if (!ready) {
-                        present_live_scroll_frame(cr, offset, m_clear_background ? CAIRO_OPERATOR_SOURCE : CAIRO_OPERATOR_OVER);
-                        m_live_scroll_last_offset = offset;
-                        request_live_scroll_tick();
-                        return true;
-                }
+        if (m_live_scroll_frame_dirty && !resolve_live_repaint()) {
+                present_live_scroll_frame(cr, offset, m_clear_background ? CAIRO_OPERATOR_SOURCE : CAIRO_OPERATOR_OVER);
+                m_live_scroll_last_offset = offset;
+                request_live_scroll_tick();
+                return true;
         }
         set_repaint_deadline(0);
         m_sync_complete = false;
