@@ -731,7 +731,9 @@ viewer_transition(gconstpointer data)
 
 /* Force a paint between parts of one nine-row reply while the previous
  * notch is still moving. The first two frames establish the baseline. */
-typedef enum { SPLIT_PAIR, SPLIT_STATUS, SPLIT_THREE, SPLIT_PREFIX, SPLIT_TIMEOUT } SplitKind;
+typedef enum {
+        SPLIT_PAIR, SPLIT_STATUS, SPLIT_THREE, SPLIT_PREFIX, SPLIT_TIMEOUT, SPLIT_BLANK, SPLIT_REPEAT
+} SplitKind;
 typedef struct {
         const char* name;
         int direction;
@@ -744,6 +746,7 @@ viewer_split_wheel(gconstpointer data)
         const SplitWheel* spec = data;
         int direction = spec->direction;
         gboolean timeout = spec->kind == SPLIT_TIMEOUT;
+        gboolean edge = spec->kind == SPLIT_BLANK || spec->kind == SPLIT_REPEAT;
         VteTerminal* term = VTE_TERMINAL(vte_terminal_new());
         GtkWidget* widget = GTK_WIDGET(term);
         vte_terminal_set_xfce_smooth_scroll_output(term, !timeout, 50, 70, 20);
@@ -756,27 +759,41 @@ viewer_split_wheel(gconstpointer data)
         int x = scale * (pad.left + 60 * vte_terminal_get_char_width(term));
         vte_terminal_feed(term, "\033[?1049h\033[?25l\033[?1002h\033[?1006h", -1);
         presentation = g_get_monotonic_time();
-        int first = 40;
+        const int initial = edge ? 42 : 40;
+        int first = initial;
         const int parts[][5] = {
                 [SPLIT_PAIR] = {0, 9, 1, 8},
+                [SPLIT_BLANK] = {0, 9, 1, 8},
+                [SPLIT_REPEAT] = {0, 9, 1, 8},
                 [SPLIT_STATUS] = {0, 9, 1, 0, 8},
                 [SPLIT_THREE] = {0, 9, 1, 2, 6},
                 [SPLIT_PREFIX] = {0, 9, 1, 8, 0},
                 [SPLIT_TIMEOUT] = {0, 9, 1, 8},
         };
-        int frames = (spec->kind == SPLIT_PAIR || timeout) ? 4 : 5;
+        int frames = (spec->kind == SPLIT_PAIR || timeout || edge) ? 4 : 5;
         for (int i = 0; i < frames; ++i) {
                 presentation += i == 2 ? 40000 : G_USEC_PER_SEC / 180;
                 int before = i ? viewer_position(widget, h, x, pad.top * scale) : first * h;
                 if (i == 2) {
-                        g_assert_cmpint(direction * (before - 40 * h), >, 0);
+                        g_assert_cmpint(direction * (before - initial * h), >, 0);
                         g_assert_cmpint(direction * (first * h - before), >, 0);
                 }
                 if (i == 1 || i == 2)
                         scroll(term, direction > 0 ? GDK_SCROLL_DOWN : GDK_SCROLL_UP, 0., FALSE);
                 first += direction * parts[spec->kind][i];
                 g_autofree char* frame = viewer_frame(first, TRUE);
-                if (spec->kind == SPLIT_STATUS && i == 3) {
+                if (edge && i >= 2) {
+                        /* Both parts have the same text on the entering edge.
+                         * The first part's placeholder fills in eight rows
+                         * inside the second. Keep the coloured test stripe. */
+                        char* footer = strstr(frame, "\033[43;1H");
+                        g_autofree char* row = g_strdup_printf("\033[%d;1H\033[59X%s",
+                                                              direction > 0 ? 42 : 1,
+                                                              spec->kind == SPLIT_BLANK ? "" : "...");
+                        vte_terminal_feed(term, frame, footer - frame);
+                        vte_terminal_feed(term, row, -1);
+                        vte_terminal_feed(term, footer, -1);
+                } else if (spec->kind == SPLIT_STATUS && i == 3) {
                         vte_terminal_feed(term, "\033[43;1H\033[2KUpdating\033[60G\033[48;2;0;255;0m    \033[0m", -1);
                 } else if ((spec->kind == SPLIT_PREFIX || timeout) && i >= 3) {
                         /* A hidden cursor inside the pane marks an unfinished
@@ -1511,6 +1528,8 @@ main(int argc, char** argv)
         g_test_add_data_func("/motion/viewer-wheel/late-frame", NULL, viewer_transition);
         static const SplitWheel splits[] = {
                 {"split-down", 1, SPLIT_PAIR}, {"split-up", -1, SPLIT_PAIR},
+                {"blank-down", 1, SPLIT_BLANK}, {"blank-up", -1, SPLIT_BLANK},
+                {"repeat-down", 1, SPLIT_REPEAT}, {"repeat-up", -1, SPLIT_REPEAT},
                 {"status-down", 1, SPLIT_STATUS}, {"status-up", -1, SPLIT_STATUS},
                 {"three-down", 1, SPLIT_THREE}, {"three-up", -1, SPLIT_THREE},
                 {"prefix-down", 1, SPLIT_PREFIX}, {"prefix-up", -1, SPLIT_PREFIX},

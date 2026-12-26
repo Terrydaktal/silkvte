@@ -4122,7 +4122,7 @@ has_moving_text(RepaintRows const& before, RepaintRows const& after,
  * Only exclude rows that actually stayed put outside the overlap. */
 RepaintScroll
 wheel_repaint_scroll(Terminal::WheelFrame const& before, Terminal::WheelFrame const& after,
-                     int first_row, int end_row, int direction) noexcept
+                     int first_row, int end_row, int direction, bool continuation = false) noexcept
 {
         auto const& old_frame = direction > 0 ? before : after;
         auto const& new_frame = direction > 0 ? after : before;
@@ -4143,6 +4143,16 @@ wheel_repaint_scroll(Terminal::WheelFrame const& before, Terminal::WheelFrame co
                         --top;
                 while (bottom + 1 < end_row && old_rows[bottom + 1] == new_rows[bottom + 1 - shift])
                         ++bottom;
+
+                /* A split reply can expose the same blank or repeated row
+                 * twice, then fill the first copy inside the viewport.
+                 * Restore that one entering row only within a known wheel
+                 * region. The edge mismatch must pass the stricter overlap
+                 * check below, just like a rewrapped line. */
+                if (continuation && direction > 0 && bottom == end_row - 2)
+                        ++bottom;
+                if (continuation && direction < 0 && top == first_row + 1)
+                        --top;
 
                 /* tmux may render a wrapped line differently when it
                  * reaches an edge. Require stronger evidence for that case,
@@ -11134,7 +11144,8 @@ Terminal::resolve_live_repaint() noexcept
 
                 /* A fixed header or footer can change during a scroll.
                  * Verify the overlap within the original moving region. */
-                auto const move = wheel_repaint_scroll(wheel.before, after, top, end, amount > 0 ? 1 : -1);
+                auto const move = wheel_repaint_scroll(wheel.before, after, top, end,
+                                                       amount > 0 ? 1 : -1, true);
                 if (move.amount && move.top == top && move.bottom + 1 == end) {
                         pending = {};
                         m_live_scroll_pending_invalid = false;
